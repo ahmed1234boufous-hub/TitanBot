@@ -6,6 +6,11 @@ import { logEvent, EVENT_TYPES } from '../loggingService.js';
 import { formatLogLine } from '../../utils/logging/logEmbeds.js';
 import { Mutex } from '../../utils/mutex.js';
 import { wrapServiceBoundary } from '../../utils/errorHandler.js';
+import {
+    getLevelUpEmbedConfig,
+    buildLevelVars,
+    buildLevelUpCardV2,
+} from './levelEmbed.js';
 
 /**
  * Award XP to a member. Returns null when XP is skipped (disabled/invalid amount).
@@ -120,18 +125,40 @@ async function sendLevelUpAnnouncement(guild, member, levelData, config) {
     }
 
     const permissions = levelUpChannel.permissionsFor(guild.members.me);
-    if (!permissions || !permissions.has(['SendMessages', 'EmbedLinks'])) {
+    if (!permissions || !permissions.has('SendMessages')) {
       logger.warn(`Missing permissions to send levelup message in ${levelUpChannel.id}`);
       return;
     }
 
-    const message = config.levelUpMessage
+    const xpNeeded = getXpForLevel(levelData.level + 1);
+    const vars = buildLevelVars({ member, guild, levelData, xpNeeded });
+
+    // Components V2 card — the editable announcement (default).
+    const embedConfig = getLevelUpEmbedConfig(config);
+    const card = buildLevelUpCardV2(embedConfig, vars);
+
+    if (card) {
+      await levelUpChannel.send({
+        components: card.components,
+        flags: card.flags,
+        allowedMentions: { users: [member.id] },
+      }).catch(error => {
+        logger.error(`Failed to send level up card in channel ${levelUpChannel.id}:`, error);
+      });
+      return;
+    }
+
+    // Plain-text mode (V2 disabled from the dashboard).
+    const message = (config.levelUpMessage || '{user} has leveled up to level {level}!')
       .replace(/{user}/g, member.toString())
       .replace(/{level}/g, levelData.level)
       .replace(/{xp}/g, levelData.xp)
-      .replace(/{xpNeeded}/g, getXpForLevel(levelData.level + 1));
+      .replace(/{xpNeeded}/g, xpNeeded);
 
-    await levelUpChannel.send(message).catch(error => {
+    await levelUpChannel.send({
+      content: message,
+      allowedMentions: { users: [member.id] },
+    }).catch(error => {
       logger.error(`Failed to send level up message in channel ${levelUpChannel.id}:`, error);
     });
   } catch (error) {

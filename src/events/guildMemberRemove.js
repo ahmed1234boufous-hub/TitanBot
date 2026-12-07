@@ -2,6 +2,7 @@ import { Events, EmbedBuilder, PermissionFlagsBits } from 'discord.js';
 import { getColor, botConfig } from '../config/bot.js';
 import { getWelcomeConfig, getUserApplications, deleteApplication } from '../utils/database.js';
 import { formatWelcomeMessage } from '../utils/welcome.js';
+import { buildGoodbyeCardV2 } from '../utils/welcomeV2.js';
 import { logEvent, EVENT_TYPES } from '../services/loggingService.js';
 import { getServerCounters, updateCounter } from '../services/serverstatsService.js';
 import { getGuildBirthdays, deleteBirthday } from '../utils/database.js';
@@ -11,13 +12,13 @@ import { logger } from '../utils/logger.js';
 export default {
   name: Events.GuildMemberRemove,
   once: false,
-  
+
   async execute(member) {
     try {
         const { guild, user } = member;
-        
+
         const welcomeConfig = await getWelcomeConfig(member.client, guild.id);
-        
+
         const goodbyeChannelId = welcomeConfig?.goodbyeChannelId;
 
         if (welcomeConfig?.goodbyeEnabled && goodbyeChannelId) {
@@ -25,55 +26,81 @@ export default {
             if (channel?.isTextBased?.()) {
                 const me = guild.members.me;
                 const permissions = me ? channel.permissionsFor(me) : null;
-                if (!permissions?.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages])) {
-                    return;
-                }
+                if (permissions?.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages])) {
+                    const formatData = { user, guild, member };
+                    const canEmbed = permissions.has(PermissionFlagsBits.EmbedLinks);
+                    const goodbyeCard = buildGoodbyeCardV2(welcomeConfig, formatData);
+                    const allowedMentions = welcomeConfig?.goodbyePing
+                        ? { users: [user.id] }
+                        : { parse: [] };
+                    const pingContent = welcomeConfig?.goodbyePing ? `<@${user.id}>` : undefined;
 
-                const formatData = { user, guild, member };
-                const goodbyeMessage = formatWelcomeMessage(
-                    welcomeConfig.leaveMessage || welcomeConfig.leaveEmbed?.description || botConfig.welcome?.defaultGoodbyeMessage || '{user} has left the server.',
-                    formatData
-                );
+                    if (goodbyeCard) {
+                        try {
+                            await channel.send({
+                                components: goodbyeCard.components,
+                                flags: goodbyeCard.flags,
+                                allowedMentions,
+                            });
+                        } catch (error) {
+                            logger.debug('V2 goodbye send failed, using plain text fallback:', error.message);
+                            const goodbyeMessage = formatWelcomeMessage(
+                                welcomeConfig.leaveMessage || welcomeConfig.leaveEmbed?.description || botConfig.welcome?.defaultGoodbyeMessage || '{user} has left the server.',
+                                formatData
+                            );
+                            await channel.send({
+                                content: pingContent ? `${pingContent} ${goodbyeMessage}` : goodbyeMessage,
+                                allowedMentions,
+                            });
+                        }
+                    } else if (!canEmbed) {
+                        const goodbyeMessage = formatWelcomeMessage(
+                            welcomeConfig.leaveMessage || welcomeConfig.leaveEmbed?.description || botConfig.welcome?.defaultGoodbyeMessage || '{user} has left the server.',
+                            formatData
+                        );
+                        await channel.send({
+                            content: pingContent ? `${pingContent} ${goodbyeMessage}` : goodbyeMessage,
+                            allowedMentions,
+                        });
+                    } else {
+                        const goodbyeMessage = formatWelcomeMessage(
+                            welcomeConfig.leaveMessage || welcomeConfig.leaveEmbed?.description || botConfig.welcome?.defaultGoodbyeMessage || '{user} has left the server.',
+                            formatData
+                        );
+                        const embedTitle = formatWelcomeMessage(
+                            welcomeConfig.leaveEmbed?.title || '👋 Goodbye',
+                            formatData
+                        );
+                        const embedFooter = welcomeConfig.leaveEmbed?.footer
+                            ? (typeof welcomeConfig.leaveEmbed.footer === 'string'
+                                ? formatWelcomeMessage(welcomeConfig.leaveEmbed.footer, formatData)
+                                : formatWelcomeMessage(welcomeConfig.leaveEmbed.footer?.text || '', formatData))
+                            : `Goodbye from ${guild.name}!`;
 
-                const embedTitle = formatWelcomeMessage(
-                    welcomeConfig.leaveEmbed?.title || '👋 Goodbye',
-                    formatData
-                );
-                const embedFooter = welcomeConfig.leaveEmbed?.footer
-                    ? formatWelcomeMessage(welcomeConfig.leaveEmbed.footer, formatData)
-                    : `Goodbye from ${guild.name}!`;
+                        const embed = new EmbedBuilder()
+                            .setTitle(embedTitle)
+                            .setDescription(goodbyeMessage)
+                            .setColor(welcomeConfig.leaveEmbed?.color || getColor('error'))
+                            .setThumbnail(user.displayAvatarURL())
+                            .addFields(
+                                { name: 'User', value: `${user.tag} (${user.id})`, inline: true },
+                                { name: 'Member Count', value: guild.memberCount.toString(), inline: true }
+                            )
+                            .setTimestamp()
+                            .setFooter({ text: embedFooter });
 
-                const canEmbed = permissions.has(PermissionFlagsBits.EmbedLinks);
+                        if (typeof welcomeConfig.leaveEmbed?.image === 'string') {
+                            embed.setImage(welcomeConfig.leaveEmbed.image);
+                        } else if (welcomeConfig.leaveEmbed?.image?.url) {
+                            embed.setImage(welcomeConfig.leaveEmbed.image.url);
+                        }
 
-                if (!canEmbed) {
-                    await channel.send({
-                        content: welcomeConfig?.goodbyePing ? `<@${user.id}> ${goodbyeMessage}` : goodbyeMessage,
-                        allowedMentions: welcomeConfig?.goodbyePing ? { users: [user.id] } : { parse: [] }
-                    });
-                } else {
-                    const embed = new EmbedBuilder()
-                        .setTitle(embedTitle)
-                        .setDescription(goodbyeMessage)
-                        .setColor(welcomeConfig.leaveEmbed?.color || getColor('error'))
-                        .setThumbnail(user.displayAvatarURL())
-                        .addFields(
-                            { name: 'User', value: `${user.tag} (${user.id})`, inline: true },
-                            { name: 'Member Count', value: guild.memberCount.toString(), inline: true }
-                        )
-                        .setTimestamp()
-                        .setFooter({ text: embedFooter });
-
-                    if (typeof welcomeConfig.leaveEmbed?.image === 'string') {
-                        embed.setImage(welcomeConfig.leaveEmbed.image);
-                    } else if (welcomeConfig.leaveEmbed?.image?.url) {
-                        embed.setImage(welcomeConfig.leaveEmbed.image.url);
+                        await channel.send({
+                            content: pingContent,
+                            allowedMentions,
+                            embeds: [embed]
+                        });
                     }
-
-                    await channel.send({
-                        content: welcomeConfig?.goodbyePing ? `<@${user.id}>` : undefined,
-                        allowedMentions: welcomeConfig?.goodbyePing ? { users: [user.id] } : { parse: [] },
-                        embeds: [embed]
-                    });
                 }
             }
         }
@@ -131,7 +158,7 @@ export default {
                 for (const app of userApplications) {
                     await deleteApplication(member.client, guild.id, app.id, user.id);
                 }
-                logger.debug(`Removed ${userApplications.length} applications for user ${user.id} in guild ${guild.id}`);
+                logger.debug(`Removed ${userApplications.length} applications on member leave`);
             }
         } catch (error) {
             logger.debug('Error handling applications on member leave:', error);
@@ -143,7 +170,7 @@ export default {
         } catch (error) {
             logger.debug('Error handling leveling data on member leave:', error);
         }
-        
+
     } catch (error) {
         logger.error('Error in guildMemberRemove event:', error);
     }

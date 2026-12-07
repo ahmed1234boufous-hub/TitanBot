@@ -1,8 +1,9 @@
-import { Events, EmbedBuilder, PermissionFlagsBits } from 'discord.js';
+import { Events, EmbedBuilder, PermissionFlagsBits, MessageFlags } from 'discord.js';
 import { getColor, botConfig } from '../config/bot.js';
 import { getGuildConfig } from '../services/config/guildConfig.js';
 import { getWelcomeConfig } from '../utils/database.js';
 import { formatWelcomeMessage } from '../utils/welcome.js';
+import { buildWelcomeCardV2 } from '../utils/welcomeV2.js';
 import { logEvent, EVENT_TYPES } from '../services/loggingService.js';
 import { getServerCounters, updateCounter } from '../services/serverstatsService.js';
 import { setBirthday as dbSetBirthday } from '../utils/database.js';
@@ -11,15 +12,15 @@ import { logger } from '../utils/logger.js';
 export default {
   name: Events.GuildMemberAdd,
   once: false,
-  
+
   async execute(member) {
     try {
         const { guild, user } = member;
-        
+
         const config = await getGuildConfig(member.client, guild.id);
-        
+
         const welcomeConfig = await getWelcomeConfig(member.client, guild.id);
-        
+
         const welcomeChannelId = welcomeConfig?.channelId;
 
         if (welcomeConfig?.enabled && welcomeChannelId) {
@@ -30,28 +31,45 @@ export default {
             // join pipeline (auto-role, verification, logging, counters) must still run.
             if (permissions?.has([PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages])) {
                 const formatData = { user, guild, member };
+
+                const canEmbed = permissions.has(PermissionFlagsBits.EmbedLinks);
+                const welcomeCard = buildWelcomeCardV2(welcomeConfig, formatData);
                 const welcomeMessage = formatWelcomeMessage(
                     welcomeConfig.welcomeMessage || welcomeConfig.welcomeEmbed?.description || botConfig.welcome?.defaultWelcomeMessage || 'Welcome {user} to {server}!',
                     formatData
                 );
-
                 const messageContent = welcomeConfig.welcomePing ? user.toString() : null;
+                const allowedMentions = welcomeConfig.welcomePing
+                    ? { users: [user.id] }
+                    : { parse: [] };
 
-                const embedTitle = formatWelcomeMessage(
-                    welcomeConfig.welcomeEmbed?.title || '🎉 Welcome!',
-                    formatData
-                );
-                const embedFooter = welcomeConfig.welcomeEmbed?.footer
-                    ? formatWelcomeMessage(welcomeConfig.welcomeEmbed.footer, formatData)
-                    : `Welcome to ${guild.name}!`;
-
-                const canEmbed = permissions.has(PermissionFlagsBits.EmbedLinks);
-
-                if (!canEmbed) {
+                if (welcomeCard) {
+                    // Components V2 card — no Embed Links permission required, no content field allowed.
+                    await sendWithFallback(channel, {
+                        components: welcomeCard.components,
+                        flags: welcomeCard.flags,
+                        allowedMentions,
+                    }, () => channel.send({
+                        content: messageContent || welcomeMessage,
+                        allowedMentions,
+                    })).catch(error => {
+                        logger.error('Failed to send Components V2 welcome card:', error);
+                    });
+                } else if (!canEmbed) {
                     await channel.send({
                         content: messageContent || welcomeMessage
                     });
                 } else {
+                    const embedTitle = formatWelcomeMessage(
+                        welcomeConfig.welcomeEmbed?.title || '🎉 Welcome!',
+                        formatData
+                    );
+                    const embedFooter = welcomeConfig.welcomeEmbed?.footer
+                        ? (typeof welcomeConfig.welcomeEmbed.footer === 'string'
+                            ? formatWelcomeMessage(welcomeConfig.welcomeEmbed.footer, formatData)
+                            : formatWelcomeMessage(welcomeConfig.welcomeEmbed.footer?.text || '', formatData))
+                        : `Welcome to ${guild.name}!`;
+
                     const embed = new EmbedBuilder()
                         .setColor(welcomeConfig.welcomeEmbed?.color || getColor('success'))
                         .setTitle(embedTitle)
@@ -63,25 +81,26 @@ export default {
                         )
                         .setTimestamp()
                         .setFooter({ text: embedFooter });
-                    
+
                     if (welcomeConfig.welcomeImage) {
                         embed.setImage(welcomeConfig.welcomeImage);
                     } else if (welcomeConfig.welcomeEmbed?.image?.url) {
                         embed.setImage(welcomeConfig.welcomeEmbed.image.url);
                     }
-                    
-                    await channel.send({ 
+
+                    await channel.send({
                         content: messageContent,
-                        embeds: [embed] 
+                        allowedMentions,
+                        embeds: [embed]
                     });
                 }
             }
         }
-        
+
         if (welcomeConfig?.roleIds && welcomeConfig.roleIds.length > 0) {
             const delay = welcomeConfig.autoRoleDelay || 0;
             const singleRoleId = welcomeConfig.roleIds[0];
-            
+
             if (delay > 0) {
                 const timeout = setTimeout(async () => {
                     const role = guild.roles.cache.get(singleRoleId);
@@ -99,7 +118,7 @@ export default {
                 }
             }
         }
-        
+
         if (config?.verification?.enabled || config?.verification?.autoVerify?.enabled) {
             await handleVerification(member, guild, config.verification, member.client);
         }
@@ -150,19 +169,32 @@ export default {
         } catch (error) {
             logger.debug('Error restoring birthday on member join:', error);
         }
-        
+
     } catch (error) {
         logger.error('Error in guildMemberAdd event:', error);
     }
   }
 };
 
+/**
+ * Send a Components V2 payload; on any Discord rejection fall back to a
+ * plain-text variant so a broken template never silently swallows the greeting.
+ */
+async function sendWithFallback(channel, v2Payload, fallback) {
+    try {
+        return await channel.send(v2Payload);
+    } catch (error) {
+        logger.debug('V2 welcome send failed, using fallback:', error.message);
+        return await fallback();
+    }
+}
+
 async function handleVerification(member, guild, verificationConfig, client) {
     const { autoVerifyOnJoin } = await import('../services/verificationService.js');
-    
+
     try {
         const result = await autoVerifyOnJoin(client, guild, member, verificationConfig);
-        
+
         if (result.autoVerified) {
             logger.info('User auto-verified on join', {
                 guildId: guild.id,
@@ -175,6 +207,7 @@ async function handleVerification(member, guild, verificationConfig, client) {
             logger.debug('User not auto-verified on join', {
                 guildId: guild.id,
                 userId: member.id,
+                userTag: member.user.tag,
                 reason: result.reason
             });
         }
