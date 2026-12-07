@@ -1,4 +1,11 @@
-const DEFAULT_MEDIATION_TEMPLATES = {
+// moderationEmbeds.js — editable embed templates for every moderation action.
+// Fixed: buildModerationActionEmbed previously used `await import()` inside a
+// non-async function (hard SyntaxError that crashed the whole module).
+// Extended: templates now exist for ALL actions shipped by /moderation-command.
+
+import { EmbedBuilder } from 'discord.js';
+
+export const DEFAULT_MODERATION_TEMPLATES = {
   timeout: {
     title: '⏳ User Timed Out',
     description: '**Target:** {target}\n**Moderator:** {moderator}\n**Duration:** {duration}\n**Reason:** {reason}',
@@ -34,7 +41,90 @@ const DEFAULT_MEDIATION_TEMPLATES = {
     description: '**Target:** {target}\n**Moderator:** {moderator}\n**Reason:** {reason}\n**Case ID:** #{caseId}',
     color: '#E67E22',
     footer: 'TitanBot Moderation'
-  }
+  },
+  purge: {
+    title: '🧹 Messages Purged',
+    description: '**Channel:** {channel}\n**Moderator:** {moderator}\n**Deleted:** {amount} messages',
+    color: '#99AAB5',
+    footer: 'TitanBot Moderation'
+  },
+  lock: {
+    title: '🔒 Channel Locked',
+    description: '**Channel:** {channel}\n**Moderator:** {moderator}\n**Reason:** {reason}',
+    color: '#ED4245',
+    footer: 'TitanBot Moderation'
+  },
+  unlock: {
+    title: '🔓 Channel Unlocked',
+    description: '**Channel:** {channel}\n**Moderator:** {moderator}',
+    color: '#57F287',
+    footer: 'TitanBot Moderation'
+  },
+  dm: {
+    title: '📨 Staff DM Delivered',
+    description: '**Recipient:** {target}\n**Moderator:** {moderator}\n**Message:** {message}',
+    color: '#5865F2',
+    footer: 'TitanBot Moderation'
+  },
+  say: {
+    title: '💬 Message Sent',
+    description: '**Channel:** {channel}\n**Moderator:** {moderator}\n**Message:** {message}',
+    color: '#3498DB',
+    footer: 'TitanBot Moderation'
+  },
+  massban: {
+    title: '⛔ Mass Ban Executed',
+    description: '**Moderator:** {moderator}\n**Reason:** {reason}\n**Users:** {targets}',
+    color: '#ED4245',
+    footer: 'TitanBot Moderation'
+  },
+  masskick: {
+    title: '👢 Mass Kick Executed',
+    description: '**Moderator:** {moderator}\n**Reason:** {reason}\n**Users:** {targets}',
+    color: '#E67E22',
+    footer: 'TitanBot Moderation'
+  },
+  warnings: {
+    title: '📜 Warning History',
+    description: '**Target:** {target}\n**Total warns:** {totalWarns}\n**Requested by:** {moderator}',
+    color: '#FAA61A',
+    footer: 'TitanBot Moderation'
+  },
+};
+
+export const MODERATION_ACTIONS = {
+  timeout: 'Timeout',
+  untimeout: 'Untimeout',
+  warn: 'Warn',
+  ban: 'Ban',
+  unban: 'Unban',
+  kick: 'Kick',
+  purge: 'Purge',
+  lock: 'Lock',
+  unlock: 'Unlock',
+  dm: 'DM',
+  say: 'Say',
+  massban: 'Mass Ban',
+  masskick: 'Mass Kick',
+  warnings: 'Warnings',
+};
+
+/** Tokens each action accepts in title/description/footer. */
+export const MODERATION_ACTION_TOKENS = {
+  timeout: '{target} {moderator} {reason} {duration}',
+  untimeout: '{target} {moderator} {reason}',
+  warn: '{target} {moderator} {reason} {totalWarns}',
+  ban: '{target} {moderator} {reason} {caseId}',
+  unban: '{target} {moderator} {reason} {caseId}',
+  kick: '{target} {moderator} {reason} {caseId}',
+  purge: '{channel} {moderator} {amount}',
+  lock: '{channel} {moderator} {reason}',
+  unlock: '{channel} {moderator}',
+  dm: '{target} {moderator} {message}',
+  say: '{channel} {moderator} {message}',
+  massban: '{moderator} {reason} {targets}',
+  masskick: '{moderator} {reason} {targets}',
+  warnings: '{target} {moderator} {totalWarns}',
 };
 
 function replaceTokens(value, variables = {}) {
@@ -61,7 +151,7 @@ function normalizeHexColor(color) {
 }
 
 function getActionDefaults(action) {
-  return DEFAULT_MEDIATION_TEMPLATES[action] || DEFAULT_MEDIATION_TEMPLATES.timeout;
+  return DEFAULT_MODERATION_TEMPLATES[action] || DEFAULT_MODERATION_TEMPLATES.timeout;
 }
 
 export function getModerationEmbedConfig(guildConfig, action) {
@@ -86,7 +176,8 @@ export function buildModerationActionEmbed(guildConfig, action, variables = {}) 
   const title = replaceTokens(template.title || '', variables);
   const footer = replaceTokens(template.footer || '', variables);
   const color = normalizeHexColor(template.color) ?? 0x5865F2;
-  const embed = new (await import('discord.js')).EmbedBuilder()
+
+  const embed = new EmbedBuilder()
     .setTitle(title)
     .setDescription(description)
     .setColor(color);
@@ -104,4 +195,11 @@ export function buildModerationActionEmbed(guildConfig, action, variables = {}) 
 
 export function buildModerationDashboardPreview(guildConfig, action, variables = {}) {
   return buildModerationActionEmbed(guildConfig, action, variables);
+}
+
+/** Count customized fields for one action (for panel status lines). */
+export function countModerationOverrides(guildConfig, action) {
+  const saved = guildConfig?.moderationEmbeds?.[action] || {};
+  return ['title', 'description', 'color', 'footer', 'image']
+    .filter((key) => saved[key] !== undefined && saved[key] !== '').length;
 }
