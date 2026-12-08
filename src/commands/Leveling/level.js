@@ -140,7 +140,7 @@ export default {
                             `**XP per Message:** ${xpMin} – ${xpMax}\n` +
                             `**XP Cooldown:** ${xpCooldown}s\n` +
                             `**Level-up Message:** \`${message}\`\n\n` +
-                            `Use \`/leveling dashboard\` or \`/leveling-panel\` to adjust any of these settings at any time.`,
+                            `Use \`/leveling dashboard\` to adjust any of these settings at any time.`,
                         color: 'success',
                     }),
                 ],
