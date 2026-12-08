@@ -24,8 +24,17 @@ export const CATEGORY_ICONS = {
   Welcome: '👋',
 };
 
-/** Commands that always stay available so admins can recover access. */
-export const PROTECTED_COMMANDS = new Set(['commands', 'configwizard']);
+/**
+ * Commands that always stay available so admins can recover access.
+ * The command loader auto-prefixes every command with its module
+ * (/commands -> /core-commands), so both forms are protected.
+ */
+export const PROTECTED_COMMANDS = new Set([
+  'commands',
+  'configwizard',
+  'core-commands',
+  'core-configwizard',
+]);
 
 export function normalizeCategoryKey(category) {
   return String(category || '')
