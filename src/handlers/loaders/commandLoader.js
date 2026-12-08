@@ -282,6 +282,12 @@ function prepareCommandsForRegistration(commands) {
 
     logger.warn(`Command count (${commands.length}) exceeds Discord limit (${MAX_COMMANDS}), truncating...`);
     const truncated = commands.slice(0, MAX_COMMANDS);
+    const dropped = commands.slice(MAX_COMMANDS);
+    logger.error(`⚠️  ${dropped.length} command(s) NOT registered — over Discord's ${MAX_COMMANDS} global command cap:`);
+    for (const cmd of dropped) {
+        logger.error(`  - DROPPED: /${cmd.name}`);
+    }
+    logger.error(`Remove or consolidate commands so the total stays under ${MAX_COMMANDS}; dropped commands silently disappear from Discord until this is fixed.`);
     logger.info(`Truncated to ${truncated.length} commands for registration`);
     return truncated;
 }
