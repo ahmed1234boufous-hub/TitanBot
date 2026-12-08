@@ -91,38 +91,67 @@ export const CV2_FLAGS = MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral;
 
 // ---------- Welcome panel ----------
 
+/**
+ * Fully customizable Welcome module control panel (Components V2).
+ * Covers welcome + goodbye: channels, pings, embed/message editing,
+ * card style (V2 card vs classic embed), thumbnail, timestamp,
+ * previews, enable/disable and reset.
+ */
 export async function buildWelcomePanel(client, guild) {
     const { getWelcomeConfig } = await import('../utils/database.js');
+    const { getWelcomeTemplate, getGoodbyeTemplate } = await import('../utils/welcomeV2.js');
     const cfg = await getWelcomeConfig(client, guild.id);
+    const wt = getWelcomeTemplate(cfg);
+    const gt = getGoodbyeTemplate(cfg);
+
     const ch = cfg.channelId ? `<#${cfg.channelId}>` : '*not set*';
     const gch = cfg.goodbyeChannelId ? `<#${cfg.goodbyeChannelId}>` : '*not set*';
-    const we = cfg.welcomeEmbed || {};
-    const colorHex = typeof we.color === 'number' ? intToHex(we.color) : (we.color ? String(we.color) : '#57F287');
+    const styleV2 = wt.v2 !== false;
+
+    const embedSummary = (t) =>
+        `**Title:** ${safeText(t.title, 80)}\n` +
+        `**Color:** \`${typeof t.color === 'number' ? intToHex(t.color) : '#57F287'}\` · **Footer:** ${safeText(t.footer, 60) || '—'}\n` +
+        `**Image:** ${t.image ? 'set' : 'none'} · **Thumbnail:** ${t.thumbnail ? 'on' : 'off'} · **Timestamp:** ${t.showTimestamp ? 'on' : 'off'}\n` +
+        `${safeText(t.description, 200)}`;
 
     return buildCV2({
         accent: cfg.enabled ? 0x57F287 : 0xED4245,
         blocks: [
             cv2Title('👋 Welcome Module — Control Panel'),
             cv2Text(
-                `**Status:** ${cfg.enabled ? '🟢 Enabled' : '🔴 Disabled'}\n` +
-                `**Welcome channel:** ${ch}\n` +
-                `**Goodbye channel:** ${gch}\n` +
-                `**Ping on welcome:** ${cfg.welcomePing ? 'Yes' : 'No'}\n` +
-                `**Ping on goodbye:** ${cfg.goodbyePing ? 'Yes' : 'No'}\n` +
-                `**Welcome title:** ${safeText(we.title || '🎉 Welcome!', 100)}\n` +
-                `**Welcome color:** \`${colorHex}\`\n` +
-                `**Placeholders:** \`{user}\` \`{username}\` \`{server}\` \`{memberCount}\``
+                `**Module:** ${cfg.enabled ? '🟢 Enabled' : '🔴 Disabled'} · **Goodbye:** ${cfg.goodbyeEnabled ? '🟢 Enabled' : '🔴 Disabled'}\n` +
+                `**Welcome channel:** ${ch} · **Ping:** ${cfg.welcomePing ? 'Yes' : 'No'}\n` +
+                `**Goodbye channel:** ${gch} · **Ping:** ${cfg.goodbyePing ? 'Yes' : 'No'}\n` +
+                `**Card style:** ${styleV2 ? 'Components V2 card' : 'Classic embed'}`
             ),
             cv2Separator(),
-            cv2Text('### Embed editing'),
+            cv2Text('### Welcome message'),
+            cv2Text(embedSummary(wt)),
+            cv2Text('### Goodbye message'),
+            cv2Text(embedSummary(gt)),
+            cv2Separator(),
+            cv2Text('**Placeholders:** `{user}` `{username}` `{user.tag}` `{server}` `{memberCount}`'),
             cv2Buttons([
-                btn(`wcv2_edit_welcome:${guild.id}`, 'Edit Welcome Embed', ButtonStyle.Primary),
-                btn(`wcv2_edit_goodbye:${guild.id}`, 'Edit Goodbye Embed', ButtonStyle.Primary),
+                btn(`wcv2_edit_welcome:${guild.id}`, 'Edit Welcome Message', ButtonStyle.Primary),
+                btn(`wcv2_preview_welcome:${guild.id}`, 'Preview', ButtonStyle.Secondary),
+            ]),
+            cv2Buttons([
+                btn(`wcv2_edit_goodbye:${guild.id}`, 'Edit Goodbye Message', ButtonStyle.Primary),
+                btn(`wcv2_preview_goodbye:${guild.id}`, 'Preview', ButtonStyle.Secondary),
             ]),
             cv2Buttons([
                 btn(`wcv2_channel:${guild.id}`, 'Set Channels', ButtonStyle.Secondary),
-                btn(`wcv2_ping:${guild.id}`, 'Toggle Pings', ButtonStyle.Secondary),
+                btn(`wcv2_ping_welcome:${guild.id}`, cfg.welcomePing ? 'Welcome Ping: ON' : 'Welcome Ping: OFF', ButtonStyle.Secondary),
+                btn(`wcv2_ping_goodbye:${guild.id}`, cfg.goodbyePing ? 'Goodbye Ping: ON' : 'Goodbye Ping: OFF', ButtonStyle.Secondary),
+            ]),
+            cv2Buttons([
+                btn(`wcv2_style:${guild.id}`, styleV2 ? 'Style: V2 Card' : 'Style: Classic', ButtonStyle.Secondary),
+                btn(`wcv2_thumb:${guild.id}`, wt.thumbnail ? 'Thumbnail: ON' : 'Thumbnail: OFF', ButtonStyle.Secondary),
+                btn(`wcv2_stamp:${guild.id}`, wt.showTimestamp ? 'Timestamp: ON' : 'Timestamp: OFF', ButtonStyle.Secondary),
+            ]),
+            cv2Buttons([
                 btn(`wcv2_toggle:${guild.id}`, cfg.enabled ? 'Disable Module' : 'Enable Module', cfg.enabled ? ButtonStyle.Danger : ButtonStyle.Success),
+                btn(`wcv2_toggle_goodbye:${guild.id}`, cfg.goodbyeEnabled ? 'Disable Goodbye' : 'Enable Goodbye', cfg.goodbyeEnabled ? ButtonStyle.Danger : ButtonStyle.Success),
                 btn(`wcv2_reset:${guild.id}`, 'Reset', ButtonStyle.Danger),
             ]),
         ],
@@ -183,7 +212,7 @@ export async function buildModerationPanel(client, guild) {
         blocks: [
             cv2Title('🛡️ Moderation — Control Panel'),
             cv2Text(
-                `All moderation actions are available via \`/moderation-command\`.\n` +
+                `Every moderation action has its own \`/moderation-<action>\` command (e.g. \`/moderation-ban\`, \`/moderation-kick\`, \`/moderation-timeout\`).\n` +
                 `Customize the embed sent for each action below.\n` +
                 `**Placeholders:** \`{user}\` \`{moderator}\` \`{reason}\` \`{server}\` \`{duration}\``
             ),

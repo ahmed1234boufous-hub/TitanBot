@@ -1,7 +1,8 @@
-// modals/cv2/welcomecv2.js — Welcome CV2 panel modals
+// modals/cv2/welcomecv2.js — Welcome CV2 panel modals (fully customizable panel)
 import { MessageFlags, PermissionFlagsBits } from 'discord.js';
-import { updateWelcomeConfig } from '../../../utils/database.js';
+import { getWelcomeConfig, updateWelcomeConfig } from '../../../utils/database.js';
 import { buildWelcomePanel, CV2_FLAGS, isValidUrl } from '../../../services/cv2Panels.js';
+import { getWelcomeTemplate, getGoodbyeTemplate } from '../../../utils/welcomeV2.js';
 import { logger } from '../../../utils/logger.js';
 
 function guard(interaction) {
@@ -26,28 +27,47 @@ const saveEmbedModal = (kind) => async (interaction, client, args) => {
         const image = interaction.fields.getTextInputValue('image').trim();
 
         const hex = colorStr.replace('#', '');
-        const color = /^[0-9A-Fa-f]{6}$/.test(hex) ? parseInt(hex, 16) : (kind === 'goodbye' ? 0xED4245 : 0x57F287);
+        const fallbackColor = kind === 'goodbye' ? 0xED4245 : 0x57F287;
+        const color = /^[0-9A-Fa-f]{6}$/.test(hex) ? parseInt(hex, 16) : fallbackColor;
 
         if (image && !isValidUrl(image)) {
             return await interaction.reply({ content: '❌ Image URL must be a valid http(s) URL.', flags: MessageFlags.Ephemeral });
         }
 
+        const cfg = await getWelcomeConfig(client, guildId);
+        const current = kind === 'goodbye' ? getGoodbyeTemplate(cfg) : getWelcomeTemplate(cfg);
+
+        // Preserve the style flags (thumbnail / timestamp / V2 card) the user
+        // toggled on the panel; only the edited fields change here.
         const nextEmbed = {
-            title: title || (kind === 'goodbye' ? '👋 Goodbye' : '🎉 Welcome!'),
+            title: title || current.title,
             description,
             color,
-            ...(footer ? { footer: { text: footer } } : {}),
-            ...(image ? { image: { url: image } } : {}),
+            footer,
+            image,
+            thumbnail: current.thumbnail,
+            showTimestamp: current.showTimestamp,
+            v2: current.v2,
         };
 
-        const updates = kind === 'goodbye' ? { leaveEmbed: nextEmbed } : { welcomeEmbed: nextEmbed };
-        if (kind === 'welcome' && image) updates.welcomeImage = image;
+        if (kind === 'goodbye') {
+            // Keep the plain-text fallback message in sync with the embed body.
+            await updateWelcomeConfig(client, guildId, {
+                leaveEmbed: nextEmbed,
+                leaveMessage: description,
+            });
+        } else {
+            await updateWelcomeConfig(client, guildId, {
+                welcomeEmbed: nextEmbed,
+                welcomeMessage: description,
+                ...(image ? { welcomeImage: image } : {}),
+            });
+        }
 
-        await updateWelcomeConfig(client, guildId, updates);
         await respondWithPanel(interaction, client, guildId);
     } catch (error) {
         logger.error(`[wcv2 modal ${kind}] failed:`, error);
-        await interaction.reply({ content: 'Failed to save the embed.', flags: MessageFlags.Ephemeral }).catch(() => {});
+        await interaction.reply({ content: 'Failed to save the message.', flags: MessageFlags.Ephemeral }).catch(() => {});
     }
 };
 
@@ -64,12 +84,17 @@ const saveChannelModal = async (interaction, client, args) => {
             const ch = guild.channels.cache.get(welcomeChannel);
             if (!ch) return await interaction.reply({ content: '❌ Welcome channel ID not found.', flags: MessageFlags.Ephemeral });
             updates.channelId = welcomeChannel;
+            updates.enabled = true;
         }
         if (goodbyeChannel) {
             const ch = guild.channels.cache.get(goodbyeChannel);
             if (!ch) return await interaction.reply({ content: '❌ Goodbye channel ID not found.', flags: MessageFlags.Ephemeral });
             updates.goodbyeChannelId = goodbyeChannel;
             updates.goodbyeEnabled = true;
+        }
+
+        if (Object.keys(updates).length === 0) {
+            return await interaction.reply({ content: 'Nothing to save — enter at least one channel ID.', flags: MessageFlags.Ephemeral });
         }
 
         await updateWelcomeConfig(client, guildId, updates);
