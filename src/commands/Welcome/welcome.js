@@ -66,9 +66,9 @@ export default {
             const existingConfig = await getWelcomeConfig(client, guild.id);
             if (existingConfig?.channelId) {
                 logger.info(`[Welcome] Setup blocked because config already exists in channel ${existingConfig.channelId} for guild ${guild.id}`);
-                return await replyUserError(interaction, { type: ErrorTypes.UNKNOWN, message: `Welcome is already configured for <#${existingConfig.channelId}>. Use **/greet dashboard** to customize channel, message, ping, or image.` });
+                return await replyUserError(interaction, { type: ErrorTypes.UNKNOWN, message: `Welcome is already configured for <#${existingConfig.channelId}>. Use **/welcome-panel** to customize channel, message, ping, or image.` });
             }
-            
+
             if (!message || message.trim().length === 0) {
                 logger.warn(`[Welcome] Empty message provided by ${interaction.user.tag} in ${guild.name}`);
                 return await replyUserError(interaction, { type: ErrorTypes.VALIDATION, message: 'Welcome message cannot be empty' });
@@ -138,8 +138,8 @@ export default {
                         await btnInteraction.deferUpdate();
 
                         if (btnInteraction.customId === `open_greet_dashboard_${guild.id}_${interaction.id}`) {
-                            // Try to open the dashboard module by sending a follow-up instruction — the dashboard command is better opened via /greet
-                            await btnInteraction.followUp({ content: 'Open the full greet dashboard with /greet dashboard to manage advanced settings.', flags: MessageFlags.Ephemeral });
+                            // Point the user at the full Components V2 Welcome control panel.
+                            await btnInteraction.followUp({ content: 'Open the full Welcome control panel with **/welcome-panel** to manage all welcome & goodbye settings.', flags: MessageFlags.Ephemeral });
                             return;
                         }
 

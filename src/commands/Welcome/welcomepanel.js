@@ -1,12 +1,13 @@
-// welcomepanel.js — /welcomepanel : Components V2 control panel for the Welcome module
+// welcomepanel.js — /welcome-panel : fully customizable Components V2 control panel for the Welcome module
+// (welcome & goodbye messages, channels, pings, card style, previews — all editable in one panel)
 import { SlashCommandBuilder, PermissionFlagsBits, MessageFlags } from 'discord.js';
 import { buildWelcomePanel, CV2_FLAGS } from '../../services/cv2Panels.js';
 import { logger } from '../../utils/logger.js';
 
 export default {
     data: new SlashCommandBuilder()
-        .setName('welcomepanel')
-        .setDescription('Open the Welcome module control panel (editable CV2 embeds)')
+        .setName('panel')
+        .setDescription('Open the Welcome module control panel (fully customizable, Components V2)')
         .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
 
     async execute(interaction) {
@@ -18,7 +19,7 @@ export default {
             const panel = await buildWelcomePanel(interaction.client, interaction.guild);
             await interaction.reply({ components: [panel], flags: CV2_FLAGS });
         } catch (error) {
-            logger.error('[welcomepanel] failed:', error);
+            logger.error('[welcome-panel] failed:', error);
             await interaction.reply({ content: 'An error occurred while opening the Welcome panel.', flags: MessageFlags.Ephemeral }).catch(() => {});
         }
     },
