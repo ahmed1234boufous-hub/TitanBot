@@ -24,14 +24,14 @@ function truncateText(value, maxLength) {
 
 export default {
     data: new SlashCommandBuilder()
-        .setName('reactroles')
+        .setName('reactionroles')
         .setDescription('Manage reaction role assignments')
         .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
         .addSubcommand(subcommand =>
             subcommand
                 .setName('setup')
                 .setDescription('Set up a new reaction role panel')
-                .addChannelOption(option => 
+                .addChannelOption(option =>
                     option.setName('channel')
                         .setDescription('The channel to send the reaction role message to')
                         .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)
@@ -98,7 +98,7 @@ export default {
     },
 
     async autocomplete(interaction) {
-        if (interaction.commandName !== 'reactroles') return;
+        if (interaction.commandName !== 'reactionroles') return;
         if (interaction.options.getSubcommand() !== 'dashboard') return;
 
         // Autocomplete must respond within 3s. Build choices from stored panel data and
@@ -148,9 +148,9 @@ export default {
 async function handleSetup(interaction) {
     const deferSuccess = await InteractionHelper.safeDefer(interaction);
     if (!deferSuccess) return;
-    
+
     logger.info(`Reaction role setup initiated by ${interaction.user.tag} in guild ${interaction.guild.name}`);
-    
+
     const channel = interaction.options.getChannel('channel');
     const title = interaction.options.getString('title');
     const description = interaction.options.getString('description');
@@ -172,7 +172,7 @@ async function handleSetup(interaction) {
             { permission: 'ManageRoles' }
         );
     }
-    
+
     if (!channel.permissionsFor(interaction.guild.members.me).has(PermissionFlagsBits.SendMessages)) {
         throw createError(
             `Bot cannot send messages in ${channel.name}`,
@@ -195,7 +195,7 @@ async function handleSetup(interaction) {
     const roles = [];
     const roleValidationErrors = [];
     const seenRoleIds = new Set();
-    
+
     for (let i = 1; i <= 5; i++) {
         const role = interaction.options.getRole(`role${i}`);
         if (role) {
@@ -208,30 +208,30 @@ async function handleSetup(interaction) {
                 roleValidationErrors.push(`**${role.name}** - My bot's role is positioned lower than this role in your server's role hierarchy and cannot assign it`);
                 continue;
             }
-            
+
             if (hasDangerousPermissions(role)) {
                 roleValidationErrors.push(`**${role.name}** - This role has dangerous permissions (Administrator, Manage Server, etc.)`);
                 continue;
             }
-            
+
             if (role.managed) {
                 roleValidationErrors.push(`**${role.name}** - This is a managed role (integration/bot role)`);
                 continue;
             }
-            
+
             if (role.id === interaction.guild.id) {
                 roleValidationErrors.push(`**${role.name}** - Cannot use the @everyone role`);
                 continue;
             }
-            
+
             seenRoleIds.add(role.id);
             roles.push(role);
         }
     }
-    
+
     if (roleValidationErrors.length > 0) {
         const errorMsg = `The following roles cannot be added:\n${roleValidationErrors.join('\n')}`;
-        
+
         if (roles.length === 0) {
             throw createError(
                 'No valid roles provided',
@@ -240,7 +240,7 @@ async function handleSetup(interaction) {
                 { errors: roleValidationErrors }
             );
         }
-        
+
         await interaction.followUp({
             embeds: [warningEmbed('Role Validation Warning', errorMsg)],
             flags: MessageFlags.Ephemeral
@@ -575,7 +575,7 @@ async function handleDashboard(interaction, selectedPanelId) {
         throw createError(
             'No panels',
             ErrorTypes.CONFIGURATION,
-            'No reaction role panels found. Use `/reactroles setup` first.',
+            'No reaction role panels found. Use `/reactionroles setup` first.',
         );
     }
 
@@ -934,19 +934,19 @@ async function handleRemoveRole(selectInteraction, rootInteraction, panelData, p
                     embeds: [
                         new EmbedBuilder()
                             .setTitle('Reaction Roles Dashboard')
-                            .setDescription('No panels remain. Use `/reactroles setup` to create one.')
+                            .setDescription('No panels remain. Use `/reactionroles setup` to create one.')
                             .setColor(getColor('info')),
                     ],
                     components: [],
                     flags: DASHBOARD_EPHEMERAL,
                 });
             } else {
-                
+
                 await InteractionHelper.safeEditReply(rootInteraction, {
                     embeds: [
                         new EmbedBuilder()
                             .setTitle('Reaction Roles Dashboard')
-                            .setDescription('Panel deleted. Run `/reactroles dashboard` to manage another panel.')
+                            .setDescription('Panel deleted. Run `/reactionroles dashboard` to manage another panel.')
                             .setColor(getColor('success')),
                     ],
                     components: [],
@@ -1075,7 +1075,7 @@ async function handleDeletePanel(btnInteraction, rootInteraction, panelData, pan
             embeds: [
                 new EmbedBuilder()
                     .setTitle('Reaction Roles Dashboard')
-                    .setDescription('No panels remain. Use `/reactroles setup` to create one.')
+                    .setDescription('No panels remain. Use `/reactionroles setup` to create one.')
                     .setColor(getColor('info')),
             ],
             components: [],
@@ -1086,7 +1086,7 @@ async function handleDeletePanel(btnInteraction, rootInteraction, panelData, pan
             embeds: [
                 new EmbedBuilder()
                     .setTitle('Reaction Roles Dashboard')
-                    .setDescription('Panel deleted. Run `/reactroles dashboard` to manage another panel.')
+                    .setDescription('Panel deleted. Run `/reactionroles dashboard` to manage another panel.')
                     .setColor(getColor('success')),
             ],
             components: [],
