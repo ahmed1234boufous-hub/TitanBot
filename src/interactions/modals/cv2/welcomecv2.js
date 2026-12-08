@@ -1,0 +1,87 @@
+// modals/cv2/welcomecv2.js — Welcome CV2 panel modals
+import { MessageFlags, PermissionFlagsBits } from 'discord.js';
+import { updateWelcomeConfig } from '../../../utils/database.js';
+import { buildWelcomePanel, CV2_FLAGS, isValidUrl } from '../../../services/cv2Panels.js';
+import { logger } from '../../../utils/logger.js';
+
+function guard(interaction) {
+    if (!interaction.guild) return false;
+    return interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild);
+}
+
+async function respondWithPanel(interaction, client, guildId) {
+    const guild = client.guilds.cache.get(guildId) || interaction.guild;
+    const panel = await buildWelcomePanel(client, guild);
+    await interaction.reply({ components: [panel], flags: CV2_FLAGS }).catch(() => {});
+}
+
+const saveEmbedModal = (kind) => async (interaction, client, args) => {
+    try {
+        if (!guard(interaction)) return;
+        const guildId = args[0] || interaction.guildId;
+        const title = interaction.fields.getTextInputValue('title').trim();
+        const description = interaction.fields.getTextInputValue('description').trim();
+        const colorStr = interaction.fields.getTextInputValue('color').trim();
+        const footer = interaction.fields.getTextInputValue('footer').trim();
+        const image = interaction.fields.getTextInputValue('image').trim();
+
+        const hex = colorStr.replace('#', '');
+        const color = /^[0-9A-Fa-f]{6}$/.test(hex) ? parseInt(hex, 16) : (kind === 'goodbye' ? 0xED4245 : 0x57F287);
+
+        if (image && !isValidUrl(image)) {
+            return await interaction.reply({ content: '❌ Image URL must be a valid http(s) URL.', flags: MessageFlags.Ephemeral });
+        }
+
+        const nextEmbed = {
+            title: title || (kind === 'goodbye' ? '👋 Goodbye' : '🎉 Welcome!'),
+            description,
+            color,
+            ...(footer ? { footer: { text: footer } } : {}),
+            ...(image ? { image: { url: image } } : {}),
+        };
+
+        const updates = kind === 'goodbye' ? { leaveEmbed: nextEmbed } : { welcomeEmbed: nextEmbed };
+        if (kind === 'welcome' && image) updates.welcomeImage = image;
+
+        await updateWelcomeConfig(client, guildId, updates);
+        await respondWithPanel(interaction, client, guildId);
+    } catch (error) {
+        logger.error(`[wcv2 modal ${kind}] failed:`, error);
+        await interaction.reply({ content: 'Failed to save the embed.', flags: MessageFlags.Ephemeral }).catch(() => {});
+    }
+};
+
+const saveChannelModal = async (interaction, client, args) => {
+    try {
+        if (!guard(interaction)) return;
+        const guildId = args[0] || interaction.guildId;
+        const welcomeChannel = interaction.fields.getTextInputValue('welcome_channel').trim();
+        const goodbyeChannel = interaction.fields.getTextInputValue('goodbye_channel').trim();
+
+        const guild = client.guilds.cache.get(guildId) || interaction.guild;
+        const updates = {};
+        if (welcomeChannel) {
+            const ch = guild.channels.cache.get(welcomeChannel);
+            if (!ch) return await interaction.reply({ content: '❌ Welcome channel ID not found.', flags: MessageFlags.Ephemeral });
+            updates.channelId = welcomeChannel;
+        }
+        if (goodbyeChannel) {
+            const ch = guild.channels.cache.get(goodbyeChannel);
+            if (!ch) return await interaction.reply({ content: '❌ Goodbye channel ID not found.', flags: MessageFlags.Ephemeral });
+            updates.goodbyeChannelId = goodbyeChannel;
+            updates.goodbyeEnabled = true;
+        }
+
+        await updateWelcomeConfig(client, guildId, updates);
+        await respondWithPanel(interaction, client, guildId);
+    } catch (error) {
+        logger.error('[wcv2 modal channel] failed:', error);
+        await interaction.reply({ content: 'Failed to save channels.', flags: MessageFlags.Ephemeral }).catch(() => {});
+    }
+};
+
+export default [
+    { name: 'wcv2_modal_welcome', execute: saveEmbedModal('welcome') },
+    { name: 'wcv2_modal_goodbye', execute: saveEmbedModal('goodbye') },
+    { name: 'wcv2_modal_channel', execute: saveChannelModal },
+];
