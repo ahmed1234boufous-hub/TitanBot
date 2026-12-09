@@ -15,6 +15,122 @@ function getCustomMessage(guildConfigs, guildId, cmdName, defaultText, variables
   return text;
 }
 
+// ── Embed JSON ("pure code") support ─────────────────────────────────────────
+// Lets you paste raw embed code from any generator (DiscoTools, Carl-bot,
+// mee6, discord-embed-builder ...) straight into a command or the dashboard
+// panel. Accepts:
+//   {"title": "...", "description": "...", ...}            raw embed JSON
+//   {"embed": {...}}                                       single wrapper
+//   {"embeds": [{...}, ...]}                               plural wrapper
+//   {"content": "...", "embed": {...}}                     with a message
+// Code pasted inside ```json fences or with trailing commas is tolerated.
+
+function parseEmbedJsonCode(raw) {
+  let text = String(raw || '').trim();
+  if (!text) throw new Error('No code provided.');
+  // Accept code pasted inside ```json ...``` fences.
+  const fence = text.match(/^```[a-zA-Z]*\s*([\s\S]*?)\s*```$/);
+  if (fence) text = fence[1].trim();
+  // Tolerate trailing commas before } or ] (common in hand-pasted code).
+  text = text.replace(/,\s*([}\]])/g, '$1');
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch (error) {
+    throw new Error(error.message);
+  }
+  if (typeof data !== 'object' || data === null || Array.isArray(data)) {
+    throw new Error('The code must be a JSON object.');
+  }
+  const source = data.embeds?.[0] || data.embed || data;
+  if (typeof source !== 'object' || source === null || Array.isArray(source)) {
+    throw new Error('No embed object found.');
+  }
+  if (!source.title && !source.description && !Array.isArray(source.fields) && !source.author?.name) {
+    throw new Error('The embed has no title, description or fields.');
+  }
+  return { source, content: typeof data.content === 'string' ? data.content : null };
+}
+
+function embedCodeToState(source, content) {
+  const urlOf = (value) => (typeof value === 'string' ? value : value?.url || null);
+  const colorOf = (value) => {
+    if (value === undefined || value === null) return null;
+    if (typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 0xffffff) {
+      return `#${value.toString(16).padStart(6, '0')}`.toUpperCase();
+    }
+    if (typeof value === 'string') {
+      const hex = value.replace(/^#/, '');
+      if (/^[0-9a-f]{6}$/i.test(hex)) return `#${hex}`.toUpperCase();
+    }
+    return null;
+  };
+  const fields = Array.isArray(source.fields)
+    ? source.fields
+        .filter((field) => field && field.name != null && field.value != null)
+        .slice(0, 25)
+        .map((field) => ({
+          name: String(field.name).slice(0, 256),
+          value: String(field.value).slice(0, 1024),
+          inline: Boolean(field.inline)
+        }))
+    : [];
+  const author = source.author?.name
+    ? {
+        name: String(source.author.name).slice(0, 256),
+        iconUrl: urlOf(source.author.icon_url || source.author.iconURL || source.author.iconUrl),
+        url: source.author.url || source.author.link || null
+      }
+    : null;
+  const footer = source.footer?.text
+    ? {
+        text: String(source.footer.text).slice(0, 2048),
+        iconUrl: urlOf(source.footer.icon_url || source.footer.iconURL || source.footer.iconUrl)
+      }
+    : null;
+  return {
+    title: source.title ? String(source.title).slice(0, 256) : null,
+    description: source.description ? String(source.description).slice(0, 4096) : null,
+    color: colorOf(source.color),
+    author,
+    footer,
+    thumbnail: urlOf(source.thumbnail),
+    image: urlOf(source.image),
+    timestamp: Boolean(source.timestamp),
+    fields,
+    content
+  };
+}
+
+function buildEmbedFromState(state) {
+  const embed = new EmbedBuilder();
+  if (state.title) embed.setTitle(state.title);
+  if (state.description) embed.setDescription(state.description);
+  if (state.color) embed.setColor(state.color);
+  if (state.author) {
+    const author = { name: state.author.name };
+    if (state.author.iconUrl) author.iconURL = state.author.iconUrl;
+    if (state.author.url) author.url = state.author.url;
+    embed.setAuthor(author);
+  }
+  if (state.footer) {
+    const footer = { text: state.footer.text };
+    if (state.footer.iconUrl) footer.iconURL = state.footer.iconUrl;
+    embed.setFooter(footer);
+  }
+  if (state.thumbnail) embed.setThumbnail(state.thumbnail);
+  if (state.image) embed.setImage(state.image);
+  if (state.timestamp) embed.setTimestamp();
+  if (state.fields.length) embed.addFields(state.fields);
+  return embed;
+}
+
+function embedFromRawCode(raw) {
+  const { source, content } = parseEmbedJsonCode(raw);
+  const state = embedCodeToState(source, content);
+  return { embed: buildEmbedFromState(state), content: state.content };
+}
+
 module.exports = [
   {
     name: 'help',
@@ -105,14 +221,26 @@ module.exports = [
 
   {
     name: 'embed',
-    description: 'Send a custom embed',
+    description: 'Send a custom embed — plain text or raw embed JSON code',
     async execute({ message, args }) {
       const ownerId = process.env.OWNER_ID;
       if (ownerId && message.author.id !== ownerId) {
         return safeReply(message, 'Only the bot owner can use this command.');
       }
-      const text = args.join(' ');
-      if (!text) return safeReply(message, 'Usage: embed <message>');
+      const text = args.join(' ').trim();
+      if (!text) return safeReply(message, 'Usage: embed <message or embed JSON>');
+
+      // Raw code mode: paste pure embed JSON and it turns into an embed.
+      if (text.startsWith('{') || text.startsWith('```')) {
+        try {
+          const { embed, content } = embedFromRawCode(text);
+          message.channel.send({ embeds: [embed], ...(content ? { content } : {}) }).catch(() => {});
+        } catch (error) {
+          safeReply(message, `**Invalid embed JSON** — ${error.message}`);
+        }
+        return;
+      }
+
       const embed = new EmbedBuilder().setColor('#5865F2').setDescription(text);
       message.channel.send({ embeds: [embed] }).catch(() => {});
     }
