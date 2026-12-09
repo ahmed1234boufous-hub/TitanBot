@@ -141,6 +141,46 @@ function formatCitations(citationLines) {
   return formatted.join('\n\n');
 }
 
+// Returns the index of the opening '[' if `cut` falls inside a markdown
+// link [label](url), otherwise -1.
+function cutInsideLink(text, cut) {
+  const open = text.lastIndexOf('[', cut);
+  if (open === -1) return -1;
+  const mid = text.indexOf(']', open);
+  if (mid === -1 || mid >= cut) return open; // cut inside the link label
+  if (text[mid + 1] === '(') {
+    const close = text.indexOf(')', mid);
+    if (close !== -1 && close >= cut) return open; // cut inside the URL
+  }
+  return -1;
+}
+
+// Choose a safe place to cut `text` at or before `limit` (sentence, line,
+// space — and never inside a markdown link).
+function findSafeCut(text, limit) {
+  let cut = -1;
+  const sentence = Math.max(
+    text.lastIndexOf('. ', limit),
+    text.lastIndexOf('! ', limit),
+    text.lastIndexOf('? ', limit)
+  );
+  if (sentence > limit * 0.5) {
+    cut = sentence + 1;
+  } else {
+    const lineBreak = text.lastIndexOf('\n', limit);
+    if (lineBreak > limit * 0.5) cut = lineBreak + 1;
+    else {
+      const space = text.lastIndexOf(' ', limit);
+      if (space > limit * 0.25) cut = space + 1;
+    }
+  }
+  if (cut <= 0) cut = limit;
+
+  const linkOpen = cutInsideLink(text, cut);
+  if (linkOpen > 0 && linkOpen <= limit) cut = linkOpen;
+  return Math.min(Math.max(cut, 1), limit);
+}
+
 function chunkText(text, limit = PAGE_CHAR_LIMIT) {
   const value = (text || '').trim();
   if (value.length <= limit) return value ? [value] : [];
@@ -154,15 +194,25 @@ function chunkText(text, limit = PAGE_CHAR_LIMIT) {
     current = '';
   };
 
-  for (let block of blocks) {
-    while (block.length > limit) {
-      let cut = block.lastIndexOf('. ', limit);
-      if (cut < limit * 0.4) cut = limit - 1;
-      chunks.push(block.slice(0, cut + 1).trim());
-      block = block.slice(cut + 1).trim();
-    }
+  const appendBlock = (block) => {
     if (current && `${current}\n\n${block}`.length > limit) flush();
     current = current ? `${current}\n\n${block}` : block;
+  };
+
+  for (let block of blocks) {
+    if (block.length <= limit) {
+      appendBlock(block);
+      continue;
+    }
+    // Oversized block: flush pending text first (keeps order), then split safely.
+    flush();
+    let rest = block;
+    while (rest.length > limit) {
+      const cut = findSafeCut(rest, limit);
+      chunks.push(rest.slice(0, cut).trim());
+      rest = rest.slice(cut).trim();
+    }
+    if (rest) appendBlock(rest);
   }
   flush();
   return chunks;
@@ -177,9 +227,18 @@ function buildPages(answer, citationLines) {
   if (last.description.length + citations.length + 32 <= PAGE_CHAR_LIMIT) {
     last.description = `${last.description}\n\n**Citations**\n\n${citations}`;
   } else {
-    for (const chunk of chunkText(citations)) {
-      pages.push({ title: 'Citations', description: chunk });
+    // Pack citations page(s) entry by entry so links never get split.
+    const entries = citations.split('\n\n');
+    let pageText = '';
+    for (const entry of entries) {
+      if (pageText && pageText.length + entry.length + 2 > PAGE_CHAR_LIMIT) {
+        pages.push({ title: 'Citations', description: pageText });
+        pageText = entry;
+      } else {
+        pageText = pageText ? `${pageText}\n\n${entry}` : entry;
+      }
     }
+    if (pageText) pages.push({ title: 'Citations', description: pageText });
   }
   return pages;
 }
