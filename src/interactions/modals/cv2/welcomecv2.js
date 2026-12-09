@@ -1,8 +1,9 @@
 // modals/cv2/welcomecv2.js — Welcome CV2 panel modals (fully customizable panel)
 import { MessageFlags, PermissionFlagsBits } from 'discord.js';
 import { getWelcomeConfig, updateWelcomeConfig } from '../../../utils/database.js';
-import { buildWelcomePanel, CV2_FLAGS, isValidUrl } from '../../../services/cv2Panels.js';
+import { buildWelcomePanel, CV2_FLAGS, isValidUrl, parseHexColor } from '../../../services/cv2Panels.js';
 import { getWelcomeTemplate, getGoodbyeTemplate } from '../../../utils/welcomeV2.js';
+import { embedCodeToState } from '../../../utils/embedCodeImport.js';
 import { logger } from '../../../utils/logger.js';
 
 function guard(interaction) {
@@ -71,6 +72,72 @@ const saveEmbedModal = (kind) => async (interaction, client, args) => {
     }
 };
 
+// "Paste Code" modal: pasted embed JSON / Components V2 code turns into the
+// welcome/goodbye embed (placeholders like {user} keep working).
+const savePasteCodeModal = (kind) => async (interaction, client, args) => {
+    try {
+        if (!guard(interaction)) return;
+        const guildId = args[0] || interaction.guildId;
+        const raw = interaction.fields.getTextInputValue('code');
+
+        let parsed;
+        try {
+            parsed = embedCodeToState(raw);
+        } catch (error) {
+            return await interaction.reply({
+                content: `❌ **Invalid embed code** — ${String(error.message || error).slice(0, 250)}`,
+                flags: MessageFlags.Ephemeral,
+            });
+        }
+
+        const { state } = parsed;
+        if (state.image && !isValidUrl(state.image)) {
+            return await interaction.reply({ content: '❌ Image URL must be a valid http(s) URL.', flags: MessageFlags.Ephemeral });
+        }
+
+        const cfg = await getWelcomeConfig(client, guildId);
+        const current = kind === 'goodbye' ? getGoodbyeTemplate(cfg) : getWelcomeTemplate(cfg);
+        const fallbackColor = kind === 'goodbye' ? 0xED4245 : 0x57F287;
+        const color = typeof state.color === 'number'
+            ? state.color
+            : (state.color ? parseHexColor(state.color, fallbackColor) : fallbackColor);
+
+        const nextEmbed = {
+            title: state.title || current.title,
+            description: state.description || current.description,
+            color,
+            footer: state.footer?.text || '',
+            image: state.image || '',
+            // Preserve the panel style flags (thumbnail / timestamp / V2 card).
+            thumbnail: current.thumbnail,
+            showTimestamp: current.showTimestamp,
+            v2: current.v2,
+        };
+
+        if (kind === 'goodbye') {
+            await updateWelcomeConfig(client, guildId, {
+                leaveEmbed: nextEmbed,
+                leaveMessage: nextEmbed.description,
+            });
+        } else {
+            await updateWelcomeConfig(client, guildId, {
+                welcomeEmbed: nextEmbed,
+                welcomeMessage: nextEmbed.description,
+                ...(nextEmbed.image ? { welcomeImage: nextEmbed.image } : {}),
+            });
+        }
+
+        await respondWithPanel(interaction, client, guildId);
+        await interaction.followUp({
+            content: `✅ ${parsed.kind === 'cv2' ? 'Components V2 code' : 'Embed code'} imported — the ${kind} embed was updated.`,
+            flags: MessageFlags.Ephemeral,
+        }).catch(() => {});
+    } catch (error) {
+        logger.error(`[wcv2 paste modal ${kind}] failed:`, error);
+        await interaction.reply({ content: 'Failed to import the embed code.', flags: MessageFlags.Ephemeral }).catch(() => {});
+    }
+};
+
 const saveChannelModal = async (interaction, client, args) => {
     try {
         if (!guard(interaction)) return;
@@ -108,5 +175,7 @@ const saveChannelModal = async (interaction, client, args) => {
 export default [
     { name: 'wcv2_modal_welcome', execute: saveEmbedModal('welcome') },
     { name: 'wcv2_modal_goodbye', execute: saveEmbedModal('goodbye') },
+    { name: 'wcv2_modal_paste_welcome', execute: savePasteCodeModal('welcome') },
+    { name: 'wcv2_modal_paste_goodbye', execute: savePasteCodeModal('goodbye') },
     { name: 'wcv2_modal_channel', execute: saveChannelModal },
 ];

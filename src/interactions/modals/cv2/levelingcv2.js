@@ -1,7 +1,8 @@
 // modals/cv2/levelingcv2.js — Leveling CV2 panel modals
 import { MessageFlags, PermissionFlagsBits } from 'discord.js';
 import { getLevelingConfig, saveLevelingConfig } from '../../../utils/database.js';
-import { buildLevelingPanel, CV2_FLAGS, isValidUrl } from '../../../services/cv2Panels.js';
+import { buildLevelingPanel, CV2_FLAGS, isValidUrl, parseHexColor } from '../../../services/cv2Panels.js';
+import { embedCodeToState } from '../../../utils/embedCodeImport.js';
 import { logger } from '../../../utils/logger.js';
 
 function guard(interaction) {
@@ -50,6 +51,55 @@ const saveLevelUpModal = async (interaction, client, args) => {
     }
 };
 
+// "Paste Code" modal: pasted embed JSON / Components V2 code turns into the
+// level-up embed (placeholders like {user} {level} {xp} keep working).
+const savePasteLevelUpModal = async (interaction, client, args) => {
+    try {
+        if (!guard(interaction)) return;
+        const guildId = args[0] || interaction.guildId;
+        const raw = interaction.fields.getTextInputValue('code');
+
+        let parsed;
+        try {
+            parsed = embedCodeToState(raw);
+        } catch (error) {
+            return await interaction.reply({
+                content: `❌ **Invalid embed code** — ${String(error.message || error).slice(0, 250)}`,
+                flags: MessageFlags.Ephemeral,
+            });
+        }
+
+        const { state } = parsed;
+        if (state.image && !isValidUrl(state.image)) {
+            return await interaction.reply({ content: '❌ Image URL must be a valid http(s) URL.', flags: MessageFlags.Ephemeral });
+        }
+
+        const cfg = await getLevelingConfig(client, guildId);
+        const color = typeof state.color === 'number'
+            ? state.color
+            : (state.color ? parseHexColor(state.color, 0xFEE75C) : 0xFEE75C);
+
+        await saveLevelingConfig(client, guildId, {
+            ...cfg,
+            levelUpEmbed: {
+                title: state.title || '🎉 Level Up!',
+                description: state.description || 'GG {user}, you reached level {level}!',
+                color,
+                ...(state.footer?.text ? { footer: { text: state.footer.text } } : {}),
+                ...(state.image ? { image: { url: state.image } } : {}),
+            },
+        });
+        await respondWithPanel(interaction, client, guildId);
+        await interaction.followUp({
+            content: `✅ ${parsed.kind === 'cv2' ? 'Components V2 code' : 'Embed code'} imported — the level-up embed was updated.`,
+            flags: MessageFlags.Ephemeral,
+        }).catch(() => {});
+    } catch (error) {
+        logger.error('[lcv2 modal paste levelup] failed:', error);
+        await interaction.reply({ content: 'Failed to import the embed code.', flags: MessageFlags.Ephemeral }).catch(() => {});
+    }
+};
+
 const saveXpModal = async (interaction, client, args) => {
     try {
         if (!guard(interaction)) return;
@@ -78,5 +128,6 @@ const saveXpModal = async (interaction, client, args) => {
 
 export default [
     { name: 'lcv2_modal_levelup', execute: saveLevelUpModal },
+    { name: 'lcv2_modal_paste_levelup', execute: savePasteLevelUpModal },
     { name: 'lcv2_modal_xp', execute: saveXpModal },
 ];
