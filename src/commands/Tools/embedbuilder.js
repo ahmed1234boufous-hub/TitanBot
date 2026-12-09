@@ -19,6 +19,7 @@ import {
 } from 'discord.js';
 import { InteractionHelper } from '../../utils/interactionHelper.js';
 import { successEmbed } from '../../utils/embeds.js';
+import { embedCodeToState } from '../../utils/embedCodeImport.js';
 import { logger } from '../../utils/logger.js';
 import { TitanBotError, replyUserError, ErrorTypes } from '../../utils/errorHandler.js';
 import { getColor } from '../../config/bot.js';
@@ -68,104 +69,52 @@ function resolveEmbedColor(value) {
 // ── Embed JSON ("pure code") support ─────────────────────────────────────────
 // Paste raw embed code from any generator (DiscoTools, Carl-bot, mee6, ...)
 // straight into the panel: it instantly becomes the live embed. Accepts raw
-// embed JSON, {"embed": {...}}, {"embeds": [{...}]}, {"content": "...", ...},
-// code wrapped in ```json fences, and trailing commas.
+// embed JSON, {"embed": {...}}, {"embeds": [{...}]}, {"content": "..."},
+// code wrapped in ```json fences, trailing commas — and Components V2
+// payloads (containers, text displays, sections, media galleries), which are
+// converted into the embed preview. Pasted V2 code is also remembered so
+// "Post Embed" re-sends the exact original V2 message (until you edit it).
 
-function parseEmbedJsonCode(raw) {
-    let text = String(raw || '').trim();
-    if (!text) throw new Error('No code provided.');
-    // Accept code pasted inside ```json ...``` fences.
-    const fence = text.match(/^```[a-zA-Z]*\s*([\s\S]*?)\s*```$/);
-    if (fence) text = fence[1].trim();
-    // Tolerate trailing commas before } or ] (common in hand-pasted code).
-    text = text.replace(/,\s*([}\]])/g, '$1');
-    let data;
-    try {
-        data = JSON.parse(text);
-    } catch (error) {
-        throw new Error(error.message);
-    }
-    if (typeof data !== 'object' || data === null || Array.isArray(data)) {
-        throw new Error('The code must be a JSON object.');
-    }
-    const source = data.embeds?.[0] || data.embed || data;
-    if (typeof source !== 'object' || source === null || Array.isArray(source)) {
-        throw new Error('No embed object found.');
-    }
-    if (!source.title && !source.description && !Array.isArray(source.fields) && !source.author?.name) {
-        throw new Error('The embed has no title, description or fields.');
-    }
-    return { source, content: typeof data.content === 'string' ? data.content : null };
+// The shared parser lives in src/utils/embedCodeImport.js.
+function embedStateSnapshot(state) {
+    return JSON.stringify({
+        title: state.title ?? null,
+        description: state.description ?? null,
+        color: state.color ?? null,
+        author: state.author ?? null,
+        footer: state.footer ?? null,
+        thumbnail: state.thumbnail ?? null,
+        image: state.image ?? null,
+        timestamp: state.timestamp ?? false,
+        fields: state.fields ?? [],
+    });
 }
 
-function embedCodeToState(source, content) {
-    const urlOf = (value) => (typeof value === 'string' ? value : value?.url || null);
-    const colorOf = (value) => {
-        if (value === undefined || value === null) return null;
-        if (typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 0xffffff) {
-            return `#${value.toString(16).padStart(6, '0')}`.toUpperCase();
-        }
-        if (typeof value === 'string') {
-            const hex = value.replace(/^#/, '');
-            if (/^[0-9a-f]{6}$/i.test(hex)) return `#${hex}`.toUpperCase();
-        }
-        return null;
-    };
-    const fields = Array.isArray(source.fields)
-        ? source.fields
-            .filter((field) => field && field.name != null && field.value != null)
-            .slice(0, 25)
-            .map((field) => ({
-                name: String(field.name).slice(0, 256),
-                value: String(field.value).slice(0, 1024),
-                inline: Boolean(field.inline),
-            }))
-        : [];
-    const author = source.author?.name
-        ? {
-            name: String(source.author.name).slice(0, 256),
-            iconUrl: urlOf(source.author.icon_url || source.author.iconURL || source.author.iconUrl),
-            url: source.author.url || source.author.link || null,
-        }
-        : null;
-    const footer = source.footer?.text
-        ? {
-            text: String(source.footer.text).slice(0, 2048),
-            iconUrl: urlOf(source.footer.icon_url || source.footer.iconURL || source.footer.iconUrl),
-        }
-        : null;
-    return {
-        title: source.title ? String(source.title).slice(0, 256) : null,
-        description: source.description ? String(source.description).slice(0, 4096) : null,
-        color: colorOf(source.color),
-        author,
-        footer,
-        thumbnail: urlOf(source.thumbnail),
-        image: urlOf(source.image),
-        timestamp: Boolean(source.timestamp),
-        fields,
-        content,
-    };
-}
-
-// Replace the current builder state with the parsed embed code. A plain-text
-// "content" from the wrapper is prepended to the description (the panel only
-// posts embeds).
-function applyEmbedCodeToState(state, source, content) {
-    const parsed = embedCodeToState(source, content);
-    let description = parsed.description;
-    if (parsed.content) {
-        description = `${parsed.content}\n\n${description || ''}`.slice(0, 4096);
+// Replace the current builder state with the parsed embed code.
+function applyEmbedCodeToState(state, raw) {
+    const parsed = embedCodeToState(raw); // { kind, state, cv2Payload }
+    const next = parsed.state;
+    state.title = next.title;
+    state.description = next.description;
+    state.color = next.color || '#336699';
+    state.author = next.author;
+    state.footer = next.footer;
+    state.thumbnail = next.thumbnail;
+    state.image = next.image;
+    state.timestamp = next.timestamp;
+    state.fields = next.fields;
+    // Remember a Components V2 import so Post Embed can re-send the exact
+    // original V2 message. Any later edit changes the snapshot → falls back
+    // to posting the (converted) classic embed.
+    if (parsed.kind === 'cv2' && parsed.cv2Payload) {
+        state.importedKind = 'cv2';
+        state.cv2Payload = parsed.cv2Payload;
+        state.cv2Snapshot = embedStateSnapshot(state);
+    } else {
+        state.importedKind = 'embed';
+        state.cv2Payload = null;
+        state.cv2Snapshot = null;
     }
-    state.title = parsed.title;
-    state.description = description || null;
-    state.color = parsed.color || '#336699';
-    state.author = parsed.author;
-    state.footer = parsed.footer;
-    state.thumbnail = parsed.thumbnail;
-    state.image = parsed.image;
-    state.timestamp = parsed.timestamp;
-    state.fields = parsed.fields;
 }
 
 function buildPreviewEmbed(state) {
@@ -221,6 +170,9 @@ function buildDashboardEmbed(state) {
         `**Image** › ${state.image ? '✅ Set' : '`Not set`'}`,
         `**Timestamp** › ${state.timestamp ? '✅ Enabled' : '`Disabled`'}`,
         `**Fields** › ${state.fields.length} / ${MAX_FIELDS}`,
+        ...(state.importedKind === 'cv2' && state.cv2Payload
+            ? ['**Import** › 🧩 Components V2 code — Post Embed re-sends the exact original V2 message (editing switches back to a classic embed)']
+            : []),
     ];
 
     return new EmbedBuilder()
@@ -1102,10 +1054,29 @@ async function handlePostEmbed(selectInteraction, rootInteraction, state, guild)
             finalEmbed.setDescription(null);
         }
 
-        await channel.send({ embeds: [finalEmbed] });
+        // When the embed was imported from Components V2 code and has not
+        // been edited since, re-send the exact original V2 message (true
+        // Components V2 compatibility). Fall back to the converted classic
+        // embed if Discord rejects the payload.
+        let sentAsCv2 = false;
+        if (state.cv2Payload && state.cv2Snapshot && state.cv2Snapshot === embedStateSnapshot(state)) {
+            try {
+                await channel.send({
+                    flags: MessageFlags.IsComponentsV2,
+                    components: state.cv2Payload.components,
+                });
+                sentAsCv2 = true;
+            } catch (error) {
+                logger.warn('Re-posting the imported Components V2 payload failed — falling back to the classic embed:', error.message);
+            }
+        }
+
+        if (!sentAsCv2) {
+            await channel.send({ embeds: [finalEmbed] });
+        }
 
         await chanInter.followUp({
-            embeds: [successEmbed('Embed Sent', `Your embed has been posted to ${channel}.`)],
+            embeds: [successEmbed('Embed Sent', `Your ${sentAsCv2 ? 'Components V2 message' : 'embed'} has been posted to ${channel}.`)],
             flags: MessageFlags.Ephemeral,
         });
     });
@@ -1148,7 +1119,8 @@ async function handleJsonExport(selectInteraction, rootInteraction, state) {
 
 // "Paste JSON" — drop raw embed code into the builder and it instantly
 // becomes the live preview embed. Accepts raw embed JSON, {"embed": {...}}
-// and {"embeds": [{...}]} wrappers, ```json fences and trailing commas.
+// and {"embeds": [{...}]} wrappers, ```json fences, trailing commas — and
+// Components V2 payloads, which are converted (and re-postable as real V2).
 async function handleJsonImport(selectInteraction, rootInteraction, state) {
     const modal = new ModalBuilder()
         .setCustomId('eb_json_import')
@@ -1161,7 +1133,7 @@ async function handleJsonImport(selectInteraction, rootInteraction, state) {
                     .setStyle(TextInputStyle.Paragraph)
                     .setRequired(true)
                     .setMaxLength(4000)
-                    .setPlaceholder('{"title": "Welcome!", "description": "Hello **world**", "color": "#F1C40F", "fields": [{"name": "Info", "value": "Also works with {\"embed\": {...}} wrappers", "inline": true}]}'),
+                    .setPlaceholder('{"title": "Welcome!", "description": "Hello **world**", "color": "#F1C40F", "fields": [...]} — Components V2 code works too'),
             ),
         );
 
@@ -1179,8 +1151,7 @@ async function handleJsonImport(selectInteraction, rootInteraction, state) {
 
     const raw = submitted.fields.getTextInputValue('eb_json_input');
     try {
-        const { source, content } = parseEmbedJsonCode(raw);
-        applyEmbedCodeToState(state, source, content);
+        applyEmbedCodeToState(state, raw);
     } catch (error) {
         await submitted.deferUpdate().catch(() => {});
         await replyUserError(submitted, {
@@ -1220,6 +1191,10 @@ export default {
                 image:       null,
                 timestamp:   false,
                 fields:      [],
+                // set by "Paste JSON" when the pasted code is a Components V2 payload
+                importedKind: null,
+                cv2Payload:   null,
+                cv2Snapshot:  null,
             };
 
             await refreshDashboard(interaction, state);
