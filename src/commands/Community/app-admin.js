@@ -37,7 +37,7 @@ function getApplicationStatusPresentation(statusValue) {
 
 export default {
     data: new SlashCommandBuilder()
-    .setName("app-admin")
+    .setName("appadmin")
     .setDescription("Manage staff applications")
     .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
     .addSubcommand((subcommand) =>
@@ -131,7 +131,7 @@ export default {
             const selectedAppName = interaction.options.getString("application");
             await appDashboard.execute(interaction, null, interaction.client, selectedAppName);
         }
-    }, { type: 'command', commandName: 'app-admin' })
+    }, { type: 'command', commandName: 'appadmin' })
 };
 
 async function handleSetup(interaction) {
@@ -545,7 +545,7 @@ async function handleList(interaction) {
             return await replyUserError(interaction, {
                 type: ErrorTypes.CONFIGURATION,
                 message: 'No applications found and no application roles configured.\n' +
-                    'Use `/app-admin roles add` to configure application roles first.'
+                    'Use `/appadmin roles add` to configure application roles first.'
             });
         }
     }

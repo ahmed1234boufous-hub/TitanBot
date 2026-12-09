@@ -186,7 +186,7 @@ export default {
 
           const focusedOption = interaction.options.getFocused(true);
 
-          if (interaction.commandName === 'community-apply' && focusedOption.name === 'application') {
+          if (interaction.commandName === 'apply' && focusedOption.name === 'application') {
             try {
               const { getApplicationRoles } = await import('../utils/database.js');
               const roles = await getApplicationRoles(client, interaction.guildId);
@@ -211,7 +211,7 @@ export default {
               });
               await interaction.respond([]);
             }
-          } else if (interaction.commandName === 'community-app-admin' && focusedOption.name === 'application') {
+          } else if (interaction.commandName === 'appadmin' && focusedOption.name === 'application') {
             try {
               const { getApplicationRoles } = await import('../utils/database.js');
               const roles = await getApplicationRoles(client, interaction.guildId);
