@@ -6,12 +6,25 @@
  * disclaimer, and ⬅️ / ➡️ page buttons.
  *
  * Works with any OpenAI-compatible chat API:
- *   OpenAI, Groq, OpenRouter, DeepSeek, local LLM gateways, ...
+ *   GLM (Z.ai), OpenAI, Groq, OpenRouter, DeepSeek, local LLM gateways, ...
  *
- * Configuration (all optional except AI_API_KEY):
- *   AI_API_KEY        API key (put it in .env locally, or Railway → Variables)
- *   AI_BASE_URL       default https://api.openai.com/v1
- *   AI_MODEL          default gpt-4o-mini
+ * GLM (Z.ai) is the zero-config default: just paste your GLM key into
+ * Railway → Variables as GLM_API_KEY and restart. The GLM endpoint (the
+ * international api.z.ai and open.bigmodel.cn endpoints are tried in turn
+ * until the key is accepted) and model (glm-5.3-flash) are picked
+ * automatically. The !glm command is a shortcut for !ask wired to the
+ * same engine.
+ *
+ * Configuration (all optional except a key):
+ *   GLM_API_KEY       GLM (Z.ai / Zhipu) API key — used automatically
+ *   AI_API_KEY        any OpenAI-compatible API key (a Zhipu-style key
+ *                     "<id>.<secret>" is detected and routed to GLM too)
+ *   AI_PROVIDER       force provider when several keys exist ('glm', 'openai')
+ *   AI_BASE_URL       default: GLM endpoints when GLM is used (both tried),
+ *                     otherwise https://api.openai.com/v1
+ *   AI_MODEL          default: glm-5.3-flash (GLM) or gpt-4o-mini
+ *                     GLM alternatives: glm-5.4, glm-5.3, glm-5.2,
+ *                     glm-5-turbo, glm-4-flash (bigmodel.cn free tier)
  *   AI_MAX_TOKENS     default 1200
  *   AI_TIMEOUT_MS     default 60000
  *   AI_COOLDOWN_MS    default 4000 (per user)
@@ -25,6 +38,17 @@ const GOLD = '#F1C40F';
 const RED = '#ED4245';
 const PAGE_CHAR_LIMIT = 3600;
 const COLLECTOR_MS = 5 * 60 * 1000;
+
+// GLM is served from two OpenAI-compatible platforms; both accept the
+// "<id>.<secret>" Zhipu-style keys. They are tried in turn until the key
+// is accepted, and the working one is remembered for later requests.
+const GLM_ENDPOINTS = [
+  'https://api.z.ai/api/paas/v4',
+  'https://open.bigmodel.cn/api/paas/v4'
+];
+const GLM_DEFAULT_MODEL = 'glm-5.3-flash';
+
+let glmEndpointIndex = null; // memoized after the first successful request
 
 const DEFAULT_SYSTEM_PROMPT = [
   'You are TitanBot, the server\'s AI assistant. Give accurate, well-structured answers.',
@@ -47,11 +71,32 @@ const DEFAULT_SYSTEM_PROMPT = [
 
 const lastAsk = new Map(); // userId -> timestamp, simple anti-spam cooldown
 
+function glmKey() {
+  return process.env.GLM_API_KEY || process.env.ZHIPU_API_KEY || '';
+}
+
+// Zhipu (GLM) keys look like "<32-hex id>.<secret>", unlike OpenAI's "sk-...".
+function looksLikeGlmKey(key) {
+  return /^[0-9a-f]{16,}\./i.test(String(key || ''));
+}
+
+function isGlmProvider() {
+  const forced = (process.env.AI_PROVIDER || '').trim().toLowerCase();
+  if (forced === 'glm') return true;
+  if (forced) return false;
+  if (process.env.AI_BASE_URL && !process.env.AI_BASE_URL.includes('bigmodel')) return false;
+  if (glmKey() && !process.env.AI_API_KEY) return true;
+  return looksLikeGlmKey(process.env.AI_API_KEY);
+}
+
 function aiConfig() {
+  const isGlm = isGlmProvider();
+  const apiKey = process.env.AI_API_KEY || glmKey();
   return {
-    apiKey: process.env.AI_API_KEY || '',
-    baseUrl: (process.env.AI_BASE_URL || 'https://api.openai.com/v1').replace(/\/+$/, ''),
-    model: process.env.AI_MODEL || 'gpt-4o-mini',
+    apiKey,
+    provider: isGlm ? 'glm' : 'openai-compatible',
+    baseUrl: (process.env.AI_BASE_URL || (isGlm ? GLM_ENDPOINTS[0] : 'https://api.openai.com/v1')).replace(/\/+$/, ''),
+    model: process.env.AI_MODEL || (isGlm ? GLM_DEFAULT_MODEL : 'gpt-4o-mini'),
     systemPrompt: process.env.AI_SYSTEM_PROMPT || DEFAULT_SYSTEM_PROMPT,
     maxTokens: Number(process.env.AI_MAX_TOKENS || 1200),
     timeoutMs: Number(process.env.AI_TIMEOUT_MS || 60000),
@@ -60,22 +105,22 @@ function aiConfig() {
 }
 
 function isAIEnabled() {
-  return Boolean(process.env.AI_API_KEY);
+  return Boolean(process.env.AI_API_KEY || glmKey());
 }
 
-async function askAI(question) {
-  const cfg = aiConfig();
-  if (!cfg.apiKey) {
-    throw new Error('AI_API_KEY is not set. Add it to your .env file (local) or to Variables on Railway, then restart.');
-  }
-  if (typeof fetch !== 'function') {
-    throw new Error('This Node.js version has no fetch(). Deploy on Node 18+.');
-  }
+// Base URLs to try for this config. A GLM key without an explicit
+// AI_BASE_URL is tried against both known GLM platforms.
+function baseUrlsFor(cfg) {
+  if (process.env.AI_BASE_URL || cfg.provider !== 'glm') return [cfg.baseUrl];
+  if (glmEndpointIndex !== null) return [GLM_ENDPOINTS[glmEndpointIndex]];
+  return GLM_ENDPOINTS.slice();
+}
 
+async function requestChat(baseUrl, cfg, question) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), cfg.timeoutMs);
   try {
-    const response = await fetch(`${cfg.baseUrl}/chat/completions`, {
+    const response = await fetch(`${baseUrl}/chat/completions`, {
       method: 'POST',
       signal: controller.signal,
       headers: {
@@ -85,6 +130,11 @@ async function askAI(question) {
       body: JSON.stringify({
         model: cfg.model,
         max_tokens: cfg.maxTokens,
+        // GLM 4.5+/5.x think by default; a Discord bot wants fast, direct
+        // answers, and reasoning tokens would silently eat the budget.
+        ...(cfg.provider === 'glm' && /glm-(4\.5|4\.6|5)/.test(cfg.model)
+          ? { thinking: { type: 'disabled' } }
+          : {}),
         messages: [
           { role: 'system', content: cfg.systemPrompt },
           { role: 'user', content: question }
@@ -98,7 +148,9 @@ async function askAI(question) {
         const body = await response.json();
         detail = body?.error?.message || JSON.stringify(body).slice(0, 300);
       } catch (_) { /* keep empty */ }
-      throw new Error(`API returned ${response.status}${detail ? `: ${detail}` : ''}`);
+      const error = new Error(`API returned ${response.status}${detail ? `: ${detail}` : ''}`);
+      error.statusCode = response.status;
+      throw error;
     }
 
     const data = await response.json();
@@ -106,6 +158,34 @@ async function askAI(question) {
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function askAI(question) {
+  const cfg = aiConfig();
+  if (!cfg.apiKey) {
+    throw new Error('No AI key set. Add GLM_API_KEY (or AI_API_KEY) to your .env file (local) or to Variables on Railway, then restart.');
+  }
+  if (typeof fetch !== 'function') {
+    throw new Error('This Node.js version has no fetch(). Deploy on Node 18+.');
+  }
+
+  const urls = baseUrlsFor(cfg);
+  let lastError = null;
+  for (let i = 0; i < urls.length; i += 1) {
+    try {
+      const answer = await requestChat(urls[i], cfg, question);
+      if (cfg.provider === 'glm' && !process.env.AI_BASE_URL) glmEndpointIndex = i;
+      return answer;
+    } catch (error) {
+      lastError = error;
+      // 401/403 = wrong platform for this key, 404 = wrong endpoint path —
+      // worth trying the next GLM endpoint. Other errors (429, 5xx, model
+      // errors, timeouts) are real and should surface immediately.
+      const retryable = [401, 403, 404].includes(error.statusCode);
+      if (!retryable || i === urls.length - 1) throw error;
+    }
+  }
+  throw lastError;
 }
 
 function splitAnswerAndCitations(text) {
@@ -127,7 +207,7 @@ function splitAnswerAndCitations(text) {
 function formatCitations(citationLines) {
   const formatted = [];
   for (const line of citationLines) {
-    const match = line.match(/^\[?(\d+)\]?\s*[-–—:.]?\s*(.*)$/);
+    const match = line.match(/^\[?(\d+)?\]?\s*[-–—:.]?\s*(.*)$/);
     if (!match) continue;
     const rest = match[2].trim();
     const url = rest.match(/https?:\/\/\S+/);
@@ -269,18 +349,6 @@ function buildNavRow(total, index) {
   );
 }
 
-const askCommand = {
-  name: 'ask',
-  description: 'Ask the AI a question (usage: ask <question>)',
-  async execute({ message, args }) {
-    const question = args.join(' ').trim();
-    if (!question) {
-      return message.reply({ content: 'Usage: **ask <question>** — or just @mention me.' }).catch(() => {});
-    }
-    await sendAIAnswer({ message, question });
-  }
-};
-
 async function sendAIAnswer({ message, question }) {
   const cfg = aiConfig();
 
@@ -290,15 +358,22 @@ async function sendAIAnswer({ message, question }) {
         .setColor(GOLD)
         .setTitle('AI is not configured yet')
         .setDescription([
-          'Add these keys and restart the bot:',
+          'Add one of these keys and restart the bot:',
           '',
-          '**Locally** → in the `.env` file next to `index.js`:',
+          '**GLM (Z.ai) — easiest**',
           '```env',
-          'AI_API_KEY=your-key-here',
+          'GLM_API_KEY=your-glm-key',
+          '```',
+          '→ GLM is then used automatically (model **glm-5.3-flash**, change it with AI_MODEL).',
+          '',
+          '**Any OpenAI-compatible API**',
+          '```env',
+          'AI_API_KEY=your-key',
           'AI_BASE_URL=https://api.openai.com/v1',
           'AI_MODEL=gpt-4o-mini',
           '```',
-          '**Railway** → your bot service → **Variables** → same names.'
+          '',
+          '**Where:** Railway → your service → **Variables** (or `.env` locally).'
         ].join('\n'))
       ]
     }).catch(() => {});
@@ -348,4 +423,29 @@ async function sendAIAnswer({ message, question }) {
   }
 }
 
-module.exports = { sendAIAnswer, isAIEnabled, askAI, askCommand };
+const askCommand = {
+  name: 'ask',
+  description: 'Ask the AI a question (usage: ask <question>)',
+  async execute({ message, args }) {
+    const question = args.join(' ').trim();
+    if (!question) {
+      return message.reply({ content: 'Usage: **ask <question>** — or just @mention me.' }).catch(() => {});
+    }
+    await sendAIAnswer({ message, question });
+  }
+};
+
+// !glm — the same gold-embed answers, named after the GLM (Z.ai) model family.
+const glmCommand = {
+  name: 'glm',
+  description: 'Ask GLM (Z.ai) a question (usage: glm <question>)',
+  async execute({ message, args }) {
+    const question = args.join(' ').trim();
+    if (!question) {
+      return message.reply({ content: 'Usage: **glm <question>** — or just @mention me.' }).catch(() => {});
+    }
+    await sendAIAnswer({ message, question });
+  }
+};
+
+module.exports = { sendAIAnswer, isAIEnabled, askAI, askCommand, glmCommand };

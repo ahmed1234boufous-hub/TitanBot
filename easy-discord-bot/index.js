@@ -1,10 +1,10 @@
 require('dotenv').config();
 const { Client, GatewayIntentBits, Partials, Collection } = require('discord.js');
 const commands = require('./modules');
-const { sendAIAnswer, isAIEnabled, askCommand } = require('./ai');
+const { sendAIAnswer, isAIEnabled, askCommand, glmCommand } = require('./ai');
 
-// Register the AI command alongside the module commands (also shows up in !help).
-commands.push(askCommand);
+// Register the AI commands alongside the module commands (also shows up in !help).
+commands.push(askCommand, glmCommand);
 
 const PREFIX = process.env.PREFIX || '!';
 const TOKEN = process.env.DISCORD_TOKEN;
@@ -39,7 +39,7 @@ function getGuildConfig(guildId) {
 }
 
 client.once('ready', () => {
-  console.log(`Logged in as ${client.user.tag}${isAIEnabled() ? ' | AI answers: on' : ' | AI answers: off (set AI_API_KEY)'}`);
+  console.log(`Logged in as ${client.user.tag}${isAIEnabled() ? ' | AI answers: on' : ' | AI answers: off (set GLM_API_KEY or AI_API_KEY)'}`);
   client.user.setPresence({ activities: [{ name: `${PREFIX}help | easy bot`, type: 0 }], status: 'online' });
 });
 
