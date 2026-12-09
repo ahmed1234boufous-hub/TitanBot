@@ -8,7 +8,7 @@ import { InteractionHelper } from '../../../utils/interactionHelper.js';
 import { replyUserError, ErrorTypes, createError, wrapServiceBoundary } from '../../../utils/errorHandler.js';
 export async function handleDelete(interaction, client) {
     const guild = interaction.guild;
-    const counterId = interaction.options.getString("counter-id");
+    const counterId = interaction.options.getString("counterid");
 
     try {
         await InteractionHelper.safeDefer(interaction);

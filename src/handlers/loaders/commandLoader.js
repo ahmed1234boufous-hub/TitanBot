@@ -60,25 +60,6 @@ export function normalizeModuleKey(category) {
     return String(category || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
 }
 
-/**
- * Module-prefixed command naming: every command is exposed as
- * /<module>-<commandname> (e.g. /moderation-ban, /economy-balance).
- * - The module root command keeps its bare name (e.g. /moderation, /welcome).
- * - Names that already carry the module prefix are left untouched.
- * Returns the final command name, or null when nothing can be derived.
- */
-export function applyModulePrefix(command, category) {
-    const baseName = command?.data?.name;
-    if (!baseName) return null;
-
-    const moduleKey = normalizeModuleKey(category);
-    if (!moduleKey) return baseName;
-    if (baseName === moduleKey) return baseName;
-    if (baseName.startsWith(`${moduleKey}-`)) return baseName;
-
-    return `${moduleKey}-${baseName}`;
-}
-
 export async function loadCommands(client) {
     client.commands = new Collection();
     const commandsPath = path.join(__dirname, '../../commands');
@@ -87,7 +68,6 @@ export async function loadCommands(client) {
     logger.info(`Found ${commandFiles.length} command files to load`);
 
     const uniqueCommandNames = new Set();
-    let renamedCount = 0;
 
     for (const filePath of commandFiles) {
         try {
@@ -109,22 +89,8 @@ export async function loadCommands(client) {
             command.filePath = normalizedPath;
             command.baseName = command.data.name;
 
-            // Apply the /<module>-<commandname> naming scheme.
-            const primaryCommandName = applyModulePrefix(command, category) || command.data.name;
-
-            if (primaryCommandName !== command.data.name) {
-                if (primaryCommandName.length > MAX_COMMAND_NAME_LENGTH) {
-                    logger.warn(`Prefixed name "${primaryCommandName}" exceeds ${MAX_COMMAND_NAME_LENGTH} chars — keeping "${command.data.name}"`);
-                } else {
-                    try {
-                        command.data.setName(primaryCommandName);
-                        renamedCount += 1;
-                    } catch (error) {
-                        logger.warn(`Could not rename ${command.data.name} to ${primaryCommandName}: ${error.message}`);
-                    }
-                }
-            }
-
+            // Commands keep their bare names (/ban, /balance, /embedbuilder, ...)
+            // — no module prefix, no hyphens.
             const finalCommandName = command.data.name;
 
             if (!uniqueCommandNames.has(finalCommandName)) {
@@ -144,10 +110,6 @@ export async function loadCommands(client) {
         } catch (error) {
             logger.error(`Error loading command from ${filePath}:`, error);
         }
-    }
-
-    if (renamedCount > 0) {
-        logger.info(`Module prefix applied to ${renamedCount} command(s) — every command is now /<module>-<commandname>`);
     }
 
     const commandsWithSubcommands = Array.from(client.commands.values()).filter(cmd => {
@@ -347,18 +309,9 @@ export async function reloadCommand(client, commandName) {
 
         newCommand.category = command.category;
         newCommand.filePath = command.filePath;
-        newCommand.baseName = command.baseName || newCommand.data?.name;
+        newCommand.baseName = newCommand.data?.name;
 
-        // Re-apply the /<module>-<commandname> naming scheme after reload.
-        const prefixedName = applyModulePrefix(newCommand, newCommand.category) || newCommand.data?.name;
-        if (prefixedName && prefixedName !== newCommand.data.name && prefixedName.length <= MAX_COMMAND_NAME_LENGTH) {
-            try {
-                newCommand.data.setName(prefixedName);
-            } catch (error) {
-                logger.warn(`Could not rename ${newCommand.data.name} to ${prefixedName} on reload: ${error.message}`);
-            }
-        }
-
+        // Commands keep their bare names — no module prefix, no hyphens.
         const finalName = newCommand.data.name;
         client.commands.set(finalName, newCommand);
         if (finalName !== commandName) {

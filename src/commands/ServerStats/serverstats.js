@@ -59,7 +59,7 @@ export default {
                 .setDescription("Update an existing statistics tracker")
                 .addStringOption(option =>
                     option
-                        .setName("counter-id")
+                        .setName("counterid")
                         .setDescription("The ID of the tracker to update")
                         .setRequired(true)
                 )
@@ -81,7 +81,7 @@ export default {
                 .setDescription("Delete an existing statistics tracker")
                 .addStringOption(option =>
                     option
-                        .setName("counter-id")
+                        .setName("counterid")
                         .setDescription("The ID of the tracker to delete")
                         .setRequired(true)
                 )
