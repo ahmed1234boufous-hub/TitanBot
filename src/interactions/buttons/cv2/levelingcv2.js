@@ -2,6 +2,7 @@
 import { ModalBuilder, TextInputBuilder, TextInputStyle, ActionRowBuilder, MessageFlags, PermissionFlagsBits } from 'discord.js';
 import { getLevelingConfig, saveLevelingConfig } from '../../../utils/database.js';
 import { buildLevelingPanel } from '../../../services/cv2Panels.js';
+import { embedCodeToState } from '../../../utils/embedCodeImport.js';
 import { logger } from '../../../utils/logger.js';
 
 function row(input) { return new ActionRowBuilder().addComponents(input); }
@@ -48,6 +49,24 @@ const handleEditLevelUp = async (interaction, client, args) => {
             ));
     } catch (error) {
         logger.error('[lcv2 edit levelup] failed:', error);
+    }
+};
+
+// "Paste Code" — paste raw embed JSON / Components V2 code and it turns
+// into the level-up embed.
+const handlePasteLevelUp = async (interaction, client, args) => {
+    try {
+        if (!guard(interaction)) return await interaction.reply({ content: 'You need **Manage Server** permission.', flags: MessageFlags.Ephemeral });
+        await interaction.showModal(new ModalBuilder()
+            .setCustomId('lcv2_modal_paste_levelup')
+            .setTitle('Paste Level-Up Embed Code')
+            .addComponents(
+                row(new TextInputBuilder().setCustomId('code').setLabel('Paste your embed code (JSON)')
+                    .setStyle(TextInputStyle.Paragraph).setRequired(true).setMaxLength(4000)
+                    .setPlaceholder('{"title": "🎉 Level Up!", "description": "GG {user}, you reached level {level}!", "color": "#FEE75C"} — Components V2 code works too')),
+            ));
+    } catch (error) {
+        logger.error('[lcv2 paste levelup] failed:', error);
     }
 };
 
@@ -113,6 +132,7 @@ const handleReset = async (interaction, client, args) => {
 
 export default [
     { name: 'lcv2_edit_levelup', execute: handleEditLevelUp },
+    { name: 'lcv2_paste_levelup', execute: handlePasteLevelUp },
     { name: 'lcv2_xp', execute: handleXp },
     { name: 'lcv2_toggle_levelup', execute: handleToggleLevelUp },
     { name: 'lcv2_toggle', execute: handleToggle },

@@ -134,10 +134,12 @@ export async function buildWelcomePanel(client, guild) {
             cv2Buttons([
                 btn(`wcv2_edit_welcome:${guild.id}`, 'Edit Welcome Message', ButtonStyle.Primary),
                 btn(`wcv2_preview_welcome:${guild.id}`, 'Preview', ButtonStyle.Secondary),
+                btn(`wcv2_paste_welcome:${guild.id}`, 'Paste Code', ButtonStyle.Success),
             ]),
             cv2Buttons([
                 btn(`wcv2_edit_goodbye:${guild.id}`, 'Edit Goodbye Message', ButtonStyle.Primary),
                 btn(`wcv2_preview_goodbye:${guild.id}`, 'Preview', ButtonStyle.Secondary),
+                btn(`wcv2_paste_goodbye:${guild.id}`, 'Paste Code', ButtonStyle.Success),
             ]),
             cv2Buttons([
                 btn(`wcv2_channel:${guild.id}`, 'Set Channels', ButtonStyle.Secondary),
@@ -183,6 +185,7 @@ export async function buildLevelingPanel(client, guild) {
             cv2Text('### Embed editing'),
             cv2Buttons([
                 btn(`lcv2_edit_levelup:${guild.id}`, 'Edit Level-Up Embed', ButtonStyle.Primary),
+                btn(`lcv2_paste_levelup:${guild.id}`, 'Paste Code', ButtonStyle.Success),
             ]),
             cv2Buttons([
                 btn(`lcv2_xp:${guild.id}`, 'Set XP', ButtonStyle.Secondary),
@@ -212,8 +215,8 @@ export async function buildModerationPanel(client, guild) {
         blocks: [
             cv2Title('🛡️ Moderation — Control Panel'),
             cv2Text(
-                `Every moderation action has its own \`/moderation-<action>\` command (e.g. \`/moderation-ban\`, \`/moderation-kick\`, \`/moderation-timeout\`).\n` +
-                `Customize the embed sent for each action below.\n` +
+                `Every moderation action has its own \/<action> command (e.g. \/ban, \/kick, \/timeout).\n` +
+                `Customize the embed sent for each action below — edit it field by field or paste JSON code.\n` +
                 `**Placeholders:** \`{user}\` \`{moderator}\` \`{reason}\` \`{server}\` \`{duration}\``
             ),
             cv2Separator(),
@@ -224,6 +227,7 @@ export async function buildModerationPanel(client, guild) {
             ),
             cv2Buttons([
                 ...MOD_ACTIONS.slice(5).map(a => btn(`mcv2_edit:${guild.id}:${a}`, `Edit ${a}`, ButtonStyle.Primary)),
+                btn(`mcv2_paste:${guild.id}`, 'Paste JSON', ButtonStyle.Success),
                 btn(`mcv2_toggle:${guild.id}:all`, 'On/Off All', ButtonStyle.Secondary),
                 btn(`mcv2_reset:${guild.id}`, 'Reset All', ButtonStyle.Danger),
             ]),

@@ -5,6 +5,7 @@ import {
 } from 'discord.js';
 import { getWelcomeConfig, updateWelcomeConfig } from '../../../utils/database.js';
 import { buildWelcomePanel, CV2_FLAGS, intToHex, safeText } from '../../../services/cv2Panels.js';
+import { embedCodeToState } from '../../../utils/embedCodeImport.js';
 import {
     getWelcomeTemplate, getGoodbyeTemplate, buildGreetCardV2, applyTokens,
     WELCOME_EMBED_DEFAULTS, GOODBYE_EMBED_DEFAULTS,
@@ -80,6 +81,25 @@ const openEmbedEditor = (kind) => async (interaction, client, args) => {
         await interaction.showModal(embedModal(cfg, kind));
     } catch (error) {
         logger.error(`[wcv2 edit ${kind}] failed:`, error);
+    }
+};
+
+// "Paste Code" — drop raw embed JSON (or Components V2 code) into a modal
+// and it becomes the welcome/goodbye embed.
+const openPasteCode = (kind) => async (interaction, client, args) => {
+    try {
+        if (!guard(interaction)) return await interaction.reply({ content: 'You need **Manage Server** permission.', flags: MessageFlags.Ephemeral });
+        const isGoodbye = kind === 'goodbye';
+        await interaction.showModal(new ModalBuilder()
+            .setCustomId(`wcv2_modal_paste_${kind}`)
+            .setTitle(isGoodbye ? 'Paste Goodbye Embed Code' : 'Paste Welcome Embed Code')
+            .addComponents(
+                row(new TextInputBuilder().setCustomId('code').setLabel('Paste your embed code (JSON)')
+                    .setStyle(TextInputStyle.Paragraph).setRequired(true).setMaxLength(4000)
+                    .setPlaceholder('{"title": "👋 Welcome!", "description": "Hello {user}!", "color": "#57F287", "footer": "{server}"} — Components V2 code works too')),
+            ));
+    } catch (error) {
+        logger.error(`[wcv2 paste ${kind}] failed:`, error);
     }
 };
 
@@ -267,6 +287,8 @@ const handleReset = async (interaction, client, args) => {
 export default [
     { name: 'wcv2_edit_welcome', execute: openEmbedEditor('welcome') },
     { name: 'wcv2_edit_goodbye', execute: openEmbedEditor('goodbye') },
+    { name: 'wcv2_paste_welcome', execute: openPasteCode('welcome') },
+    { name: 'wcv2_paste_goodbye', execute: openPasteCode('goodbye') },
     { name: 'wcv2_preview_welcome', execute: handlePreview('welcome') },
     { name: 'wcv2_preview_goodbye', execute: handlePreview('goodbye') },
     { name: 'wcv2_channel', execute: handleChannel },

@@ -1,6 +1,7 @@
 // buttons/cv2/modcv2.js — Moderation CV2 panel buttons
 import { ModalBuilder, TextInputBuilder, TextInputStyle, ActionRowBuilder, MessageFlags, PermissionFlagsBits } from 'discord.js';
 import { buildModerationPanel, getModEmbeds, saveModEmbeds, MOD_ACTIONS } from '../../../services/cv2Panels.js';
+import { embedCodeToState } from '../../../utils/embedCodeImport.js';
 import { logger } from '../../../utils/logger.js';
 
 function row(input) { return new ActionRowBuilder().addComponents(input); }
@@ -52,6 +53,27 @@ const handleEdit = async (interaction, client, args) => {
     }
 };
 
+// "Paste JSON" — one modal for action + code: pasted embed JSON or
+// Components V2 code turns into that action's embed.
+const handlePaste = async (interaction, client, args) => {
+    try {
+        if (!guard(interaction)) return await interaction.reply({ content: 'You need **Moderate Members** permission.', flags: MessageFlags.Ephemeral });
+        await interaction.showModal(new ModalBuilder()
+            .setCustomId('mcv2_modal_paste')
+            .setTitle('Paste Embed Code')
+            .addComponents(
+                row(new TextInputBuilder().setCustomId('action').setLabel(`Action (${MOD_ACTIONS.join(', ')})`)
+                    .setStyle(TextInputStyle.Short).setRequired(true).setMaxLength(10)
+                    .setPlaceholder('ban')),
+                row(new TextInputBuilder().setCustomId('code').setLabel('Paste your embed code (JSON)')
+                    .setStyle(TextInputStyle.Paragraph).setRequired(true).setMaxLength(4000)
+                    .setPlaceholder('{"title": "🔨 Member banned", "description": "**{user}** was banned by **{moderator}**.\n**Reason:** {reason}", "color": "#ED4245"}')),
+            ));
+    } catch (error) {
+        logger.error('[mcv2 paste] failed:', error);
+    }
+};
+
 const handleToggle = async (interaction, client, args) => {
     try {
         if (!guard(interaction)) return await interaction.reply({ content: 'You need **Moderate Members** permission.', flags: MessageFlags.Ephemeral });
@@ -81,6 +103,7 @@ const handleReset = async (interaction, client, args) => {
 
 export default [
     { name: 'mcv2_edit', execute: handleEdit },
+    { name: 'mcv2_paste', execute: handlePaste },
     { name: 'mcv2_toggle', execute: handleToggle },
     { name: 'mcv2_reset', execute: handleReset },
 ];
