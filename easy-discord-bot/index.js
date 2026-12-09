@@ -1,6 +1,10 @@
 require('dotenv').config();
 const { Client, GatewayIntentBits, Partials, Collection } = require('discord.js');
 const commands = require('./modules');
+const { sendAIAnswer, isAIEnabled, askCommand } = require('./ai');
+
+// Register the AI command alongside the module commands (also shows up in !help).
+commands.push(askCommand);
 
 const PREFIX = process.env.PREFIX || '!';
 const TOKEN = process.env.DISCORD_TOKEN;
@@ -35,7 +39,7 @@ function getGuildConfig(guildId) {
 }
 
 client.once('ready', () => {
-  console.log(`Logged in as ${client.user.tag}`);
+  console.log(`Logged in as ${client.user.tag}${isAIEnabled() ? ' | AI answers: on' : ' | AI answers: off (set AI_API_KEY)'}`);
   client.user.setPresence({ activities: [{ name: `${PREFIX}help | easy bot`, type: 0 }], status: 'online' });
 });
 
@@ -50,6 +54,21 @@ client.on('guildMemberAdd', async (member) => {
 
 client.on('messageCreate', async (message) => {
   if (message.author.bot || !message.guild) return;
+
+  // AI answers when the bot is mentioned directly: "@TitanBot how does X work?"
+  const mentionMatch = message.content.match(new RegExp(`^<@!?${client.user.id}>\\s*`));
+  if (process.env.AI_ON_MENTION !== 'false' && mentionMatch) {
+    const question = message.content.slice(mentionMatch[0].length).trim();
+    if (question) {
+      try {
+        await sendAIAnswer({ message, question });
+      } catch (error) {
+        console.error('AI mention error:', error);
+      }
+      return;
+    }
+  }
+
   if (!message.content.startsWith(PREFIX)) return;
 
   const args = message.content.slice(PREFIX.length).trim().split(/\s+/);
