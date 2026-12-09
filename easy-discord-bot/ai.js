@@ -17,8 +17,10 @@
  *
  * Configuration (all optional except a key):
  *   GLM_API_KEY       GLM (Z.ai / Zhipu) API key — used automatically
+ *                     (GLM_KEY, ZHIPU_API_KEY and ZHIPU_KEY also work)
  *   AI_API_KEY        any OpenAI-compatible API key (a Zhipu-style key
- *                     "<id>.<secret>" is detected and routed to GLM too)
+ *                     "<id>.<secret>" is detected and routed to GLM too;
+ *                     OPENAI_API_KEY is accepted as a last-resort alias)
  *   AI_PROVIDER       force provider when several keys exist ('glm', 'openai')
  *   AI_BASE_URL       default: GLM endpoints when GLM is used (both tried),
  *                     otherwise https://api.openai.com/v1
@@ -72,7 +74,7 @@ const DEFAULT_SYSTEM_PROMPT = [
 const lastAsk = new Map(); // userId -> timestamp, simple anti-spam cooldown
 
 function glmKey() {
-  return process.env.GLM_API_KEY || process.env.ZHIPU_API_KEY || '';
+  return process.env.GLM_API_KEY || process.env.ZHIPU_API_KEY || process.env.GLM_KEY || process.env.ZHIPU_KEY || '';
 }
 
 // Zhipu (GLM) keys look like "<32-hex id>.<secret>", unlike OpenAI's "sk-...".
@@ -86,12 +88,12 @@ function isGlmProvider() {
   if (forced) return false;
   if (process.env.AI_BASE_URL && !process.env.AI_BASE_URL.includes('bigmodel')) return false;
   if (glmKey() && !process.env.AI_API_KEY) return true;
-  return looksLikeGlmKey(process.env.AI_API_KEY);
+  return looksLikeGlmKey(process.env.AI_API_KEY || process.env.OPENAI_API_KEY || '');
 }
 
 function aiConfig() {
   const isGlm = isGlmProvider();
-  const apiKey = process.env.AI_API_KEY || glmKey();
+  const apiKey = process.env.AI_API_KEY || glmKey() || process.env.OPENAI_API_KEY || '';
   return {
     apiKey,
     provider: isGlm ? 'glm' : 'openai-compatible',
@@ -105,7 +107,7 @@ function aiConfig() {
 }
 
 function isAIEnabled() {
-  return Boolean(process.env.AI_API_KEY || glmKey());
+  return Boolean(process.env.AI_API_KEY || glmKey() || process.env.OPENAI_API_KEY);
 }
 
 // Base URLs to try for this config. A GLM key without an explicit
@@ -116,7 +118,7 @@ function baseUrlsFor(cfg) {
   return GLM_ENDPOINTS.slice();
 }
 
-async function requestChat(baseUrl, cfg, question) {
+async function requestChat(baseUrl, cfg, question, sendThinking) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), cfg.timeoutMs);
   try {
@@ -132,9 +134,7 @@ async function requestChat(baseUrl, cfg, question) {
         max_tokens: cfg.maxTokens,
         // GLM 4.5+/5.x think by default; a Discord bot wants fast, direct
         // answers, and reasoning tokens would silently eat the budget.
-        ...(cfg.provider === 'glm' && /glm-(4\.5|4\.6|5)/.test(cfg.model)
-          ? { thinking: { type: 'disabled' } }
-          : {}),
+        ...(sendThinking ? { thinking: { type: 'disabled' } } : {}),
         messages: [
           { role: 'system', content: cfg.systemPrompt },
           { role: 'user', content: question }
@@ -169,20 +169,29 @@ async function askAI(question) {
     throw new Error('This Node.js version has no fetch(). Deploy on Node 18+.');
   }
 
+  // GLM 4.5+/5.x models accept a "thinking" toggle; older ones do not.
+  const useThinkingToggle = /glm-(4\.5|4\.6|5)/.test(cfg.model);
+
   const urls = baseUrlsFor(cfg);
   let lastError = null;
   for (let i = 0; i < urls.length; i += 1) {
-    try {
-      const answer = await requestChat(urls[i], cfg, question);
-      if (cfg.provider === 'glm' && !process.env.AI_BASE_URL) glmEndpointIndex = i;
-      return answer;
-    } catch (error) {
-      lastError = error;
-      // 401/403 = wrong platform for this key, 404 = wrong endpoint path —
-      // worth trying the next GLM endpoint. Other errors (429, 5xx, model
-      // errors, timeouts) are real and should surface immediately.
-      const retryable = [401, 403, 404].includes(error.statusCode);
-      if (!retryable || i === urls.length - 1) throw error;
+    for (const withThinking of (useThinkingToggle ? [true, false] : [false])) {
+      try {
+        const answer = await requestChat(urls[i], cfg, question, withThinking);
+        if (cfg.provider === 'glm' && !process.env.AI_BASE_URL) glmEndpointIndex = i;
+        return answer;
+      } catch (error) {
+        lastError = error;
+        // A 400 can mean this GLM platform rejects the "thinking" toggle —
+        // retry once without it before giving up on this endpoint.
+        if (withThinking && error.statusCode === 400) continue;
+        // 401/403 = wrong platform for this key, 404 = wrong endpoint path —
+        // worth trying the next GLM endpoint. Other errors (429, 5xx, model
+        // errors, timeouts) are real and should surface immediately.
+        const retryable = [401, 403, 404].includes(error.statusCode);
+        if (!retryable) throw error;
+        break;
+      }
     }
   }
   throw lastError;
