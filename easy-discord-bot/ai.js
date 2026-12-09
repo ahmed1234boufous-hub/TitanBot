@@ -207,7 +207,7 @@ function splitAnswerAndCitations(text) {
 function formatCitations(citationLines) {
   const formatted = [];
   for (const line of citationLines) {
-    const match = line.match(/^\[?(\d+)?\]?\s*[-–—:.]?\s*(.*)$/);
+    const match = line.match(/^\[?(\d+)\]?\s*[-–—:.]?\s*(.*)$/);
     if (!match) continue;
     const rest = match[2].trim();
     const url = rest.match(/https?:\/\/\S+/);
