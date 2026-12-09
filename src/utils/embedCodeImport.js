@@ -31,7 +31,10 @@ export function extractJsonText(raw) {
     const fence = text.match(/^```[a-zA-Z]*\s*([\s\S]*?)\s*```$/);
     if (fence) text = fence[1].trim();
     text = text.replace(/,\s*([}\]])/g, '$1');
-    if (!text.startsWith('{')) throw new Error('The code must be a JSON object (starting with “{”).');
+    if (!text.startsWith('{')) throw new Error('The code must be a JSON object (starting with “{").');
+    // Tolerate a trailing comma or stray prose after the final closing brace.
+    const last = text.lastIndexOf('}');
+    if (last !== -1 && text.slice(last + 1).trim() !== '') text = text.slice(0, last + 1);
     return text;
 }
 

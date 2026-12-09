@@ -2,6 +2,114 @@ const { EmbedBuilder, PermissionsBitField, ActionRowBuilder, ButtonBuilder, Butt
 
 const warnStore = new Map();
 
+// Turn pasted embed JSON code (from any generator, or a Components V2
+// payload) into a Discord embed. Handles ```json fences, trailing commas,
+// {"embed": {...}} / {"embeds": [...]} wrappers and V2 containers/text
+// displays/media galleries. Returns null when the text is not JSON code.
+function embedFromCode(text) {
+  let raw = String(text || '').trim();
+  if (!raw.startsWith('{') && !raw.startsWith('```')) return null;
+  const fence = raw.match(/^```[a-zA-Z]*\s*([\s\S]*?)\s*```$/);
+  if (fence) raw = fence[1].trim();
+  raw = raw.replace(/,\s*([}\]])/g, '$1');
+  let data;
+  try {
+    data = JSON.parse(raw);
+  } catch (_) {
+    return null;
+  }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+
+  // Components V2 payload: flatten container/text displays/gallery into an embed.
+  const isCv2 = data.type === 17 || (Array.isArray(data.components)
+    && data.components.some((c) => Number(c?.type) >= 9));
+  if (isCv2) {
+    const state = { color: null, paragraphs: [], title: null, image: null, thumbnail: null };
+    const walk = (components, depth = 0) => {
+      if (!Array.isArray(components) || depth > 8) return;
+      for (const c of components) {
+        if (!c || typeof c !== 'object') continue;
+        if (c.type === 17) {
+          if (state.color === null && Number.isFinite(c.accent_color ?? c.accentColor)) state.color = c.accent_color ?? c.accentColor;
+          walk(c.components, depth + 1);
+        } else if (c.type === 10 && c.content) {
+          const heading = String(c.content).match(/^#{1,3}\s+(.*)$/s);
+          if (heading && !state.title && state.paragraphs.length === 0) state.title = heading[1].trim().slice(0, 256);
+          else state.paragraphs.push(String(c.content));
+        } else if (c.type === 9) {
+          if (c.accessory?.type === 11) {
+            const url = c.accessory.media?.url || c.accessory.thumbnail?.url;
+            if (url && !state.thumbnail) state.thumbnail = url;
+          }
+          walk(c.components, depth + 1);
+        } else if (c.type === 12) {
+          const url = (c.items || []).map((i) => i.media?.url).find(Boolean);
+          if (url && !state.image) state.image = url;
+        } else if (c.type === 13) {
+          const url = c.file?.url || (typeof c.file === 'string' ? c.file : null);
+          if (url && !state.image) state.image = url;
+        }
+      }
+    };
+    walk(data.type === 17 ? [data] : data.components, 0);
+    const description = state.paragraphs.join('\n\n').slice(0, 4096);
+    if (!state.title && !description && !state.image) return null;
+    const embed = new EmbedBuilder();
+    if (state.title) embed.setTitle(state.title);
+    if (description) embed.setDescription(description);
+    if (state.color !== null) embed.setColor(state.color);
+    if (state.image) embed.setImage(state.image);
+    if (state.thumbnail) embed.setThumbnail(state.thumbnail);
+    if (typeof data.content === 'string' && data.content) {
+      embed.setDescription(`${data.content}\n\n${embed.data.description || ''}`.slice(0, 4096));
+    }
+    return embed;
+  }
+
+  const source = data.embeds?.[0] || data.embed || data;
+  if (!source || typeof source !== 'object' || Array.isArray(source)) return null;
+  if (!source.title && !source.description && !Array.isArray(source.fields) && !source.author?.name) return null;
+
+  try {
+    const embed = new EmbedBuilder();
+    if (source.title) embed.setTitle(String(source.title).slice(0, 256));
+    if (source.description) embed.setDescription(String(source.description).slice(0, 4096));
+    if (Number.isFinite(source.color)) embed.setColor(source.color);
+    else if (typeof source.color === 'string' && /^#?[0-9a-f]{1,6}$/i.test(source.color)) {
+      embed.setColor(parseInt(source.color.replace('#', '').padStart(6, '0'), 16));
+    }
+    if (source.author?.name) {
+      embed.setAuthor({
+        name: String(source.author.name).slice(0, 256),
+        ...(source.author.icon_url ? { iconURL: source.author.icon_url } : {}),
+        ...(source.author.url ? { url: source.author.url } : {})
+      });
+    }
+    if (source.footer?.text) {
+      embed.setFooter({
+        text: String(source.footer.text).slice(0, 2048),
+        ...(source.footer.icon_url ? { iconURL: source.footer.icon_url } : {})
+      });
+    }
+    if (typeof source.thumbnail === 'string') embed.setThumbnail(source.thumbnail);
+    else if (source.thumbnail?.url) embed.setThumbnail(source.thumbnail.url);
+    if (typeof source.image === 'string') embed.setImage(source.image);
+    else if (source.image?.url) embed.setImage(source.image.url);
+    if (Array.isArray(source.fields)) {
+      embed.addFields(source.fields
+        .filter((f) => f && f.name != null && f.value != null)
+        .slice(0, 25)
+        .map((f) => ({ name: String(f.name).slice(0, 256), value: String(f.value).slice(0, 1024), inline: Boolean(f.inline) })));
+    }
+    if (typeof data.content === 'string' && data.content) {
+      embed.setDescription(`${data.content}\n\n${embed.data.description || ''}`.slice(0, 4096));
+    }
+    return embed;
+  } catch (_) {
+    return null;
+  }
+}
+
 function safeReply(message, text) {
   return message.reply({ content: text }).catch(() => {});
 }
@@ -127,14 +235,22 @@ module.exports = [
 
   {
     name: 'embed',
-    description: 'Send a custom embed',
+    description: 'Send a custom embed — or paste raw embed JSON code and it turns into an embed',
     async execute({ message, args }) {
       const ownerId = process.env.OWNER_ID;
       if (ownerId && message.author.id !== ownerId) {
         return safeReply(message, 'Only the bot owner can use this command.');
       }
       const text = args.join(' ');
-      if (!text) return safeReply(message, 'Usage: embed <message>');
+      if (!text) return safeReply(message, 'Usage: embed <message> — or paste raw embed JSON code, e.g. embed {"title": "Hi", "description": "Hello!", "color": "#F1C40F"}');
+
+      // Paste pure code → it becomes an embed (classic embed JSON or a
+      // Components V2 payload).
+      const fromCode = embedFromCode(text);
+      if (fromCode) {
+        return message.channel.send({ embeds: [fromCode] }).catch(() => {});
+      }
+
       const embed = new EmbedBuilder().setColor('#5865F2').setDescription(text);
       message.channel.send({ embeds: [embed] }).catch(() => {});
     }
@@ -532,7 +648,7 @@ module.exports = [
   },
 
   {
-    name: 'moderation-dashboard',
+    name: 'moderation',
     description: 'Open the moderation dashboard for editing templates',
     async execute({ message, guildConfigs }) {
       if (!message.member.permissions.has(PermissionsBitField.Flags.ModerateMembers) && !message.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) {
@@ -716,137 +832,3 @@ module.exports = [
     }
   }
 ];
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
