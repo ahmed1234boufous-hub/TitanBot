@@ -1,3 +1,17 @@
+// aiService.js — TitanBot AI answers, powered by the GLM (Z.ai) API key you
+// paste into Railway → Variables (or any OpenAI-compatible provider).
+//
+// Zero-config GLM: set GLM_API_KEY (recommended — the key from z.ai /
+// bigmodel.cn) and the endpoints (https://api.z.ai/api/paas/v4, falling back
+// to https://open.bigmodel.cn/api/paas/v4) and model (glm-5.3-flash) are
+// picked automatically. Aliases accepted: GLM_KEY, ZHIPU_API_KEY, ZHIPU_KEY.
+// A Zhipu-style key ("<id>.<secret>") pasted into AI_API_KEY or
+// OPENAI_API_KEY is detected and routed to GLM too. Any other provider works
+// with AI_API_KEY + AI_BASE_URL (+ AI_MODEL).
+//
+// Optional tuning: AI_MAX_TOKENS (1200), AI_TIMEOUT_MS (60000),
+// AI_COOLDOWN_MS (4000), AI_SYSTEM_PROMPT, AI_PROVIDER ('glm' to force).
+
 import { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, ComponentType } from 'discord.js';
 import { logger } from '../utils/logger.js';
 
@@ -6,13 +20,16 @@ const RED = '#ED4245';
 const PAGE_CHAR_LIMIT = 3600;
 const COLLECTOR_MS = 5 * 60 * 1000;
 
+// GLM is served from two OpenAI-compatible platforms; both accept the
+// "<id>.<secret>" Zhipu-style keys. They are tried in turn until the key is
+// accepted, and the working one is remembered for later requests.
 const GLM_ENDPOINTS = [
     'https://api.z.ai/api/paas/v4',
     'https://open.bigmodel.cn/api/paas/v4',
 ];
 const GLM_DEFAULT_MODEL = 'glm-5.3-flash';
 
-let glmEndpointIndex = null;
+let glmEndpointIndex = null; // memoized after the first successful request
 
 const DEFAULT_SYSTEM_PROMPT = [
     'You are TitanBot, the server\'s AI assistant. Give accurate, well-structured answers.',
@@ -37,6 +54,7 @@ function glmKey() {
     return process.env.GLM_API_KEY || process.env.ZHIPU_API_KEY || process.env.GLM_KEY || process.env.ZHIPU_KEY || '';
 }
 
+// Zhipu (GLM) keys look like "<32-hex id>.<secret>", unlike OpenAI's "sk-...".
 function looksLikeGlmKey(key) {
     return /^[0-9a-f]{16,}\./i.test(String(key || ''));
 }
@@ -112,6 +130,8 @@ async function requestChat(baseUrl, cfg, question, sendThinking) {
             body: JSON.stringify({
                 model: cfg.model,
                 max_tokens: cfg.maxTokens,
+                // GLM 4.5+/5.x think by default; a Discord bot wants fast,
+                // direct answers, and reasoning tokens would eat the budget.
                 ...(sendThinking ? { thinking: { type: 'disabled' } } : {}),
                 messages: [
                     { role: 'system', content: cfg.systemPrompt },
@@ -150,6 +170,7 @@ export async function askAI(question) {
         throw new Error('This Node.js version has no fetch(). Deploy on Node 18+.');
     }
 
+    // GLM 4.5+/5.x models accept a "thinking" toggle; older ones do not.
     const useThinkingToggle = /glm-(4\.5|4\.6|4\.7|5)/i.test(cfg.model);
 
     const urls = baseUrlsFor(cfg);
@@ -162,7 +183,13 @@ export async function askAI(question) {
                 return answer;
             } catch (error) {
                 lastError = error;
+                // A 400 can mean this GLM platform rejects the "thinking"
+                // toggle — retry once without it before giving up on this
+                // endpoint.
                 if (withThinking && error.statusCode === 400) continue;
+                // 401/403 = wrong platform for this key, 404 = wrong
+                // endpoint path — worth trying the next GLM endpoint. Other
+                // errors (429, 5xx, model errors, timeouts) are real.
                 const retryable = [401, 403, 404].includes(error.statusCode);
                 if (!retryable) throw error;
                 break;
@@ -270,6 +297,8 @@ function chunkText(text, limit = PAGE_CHAR_LIMIT) {
             appendBlock(block);
             continue;
         }
+        // Oversized block: flush pending text first (keeps order), then
+        // split safely.
         flush();
         let rest = block;
         while (rest.length > limit) {
@@ -293,6 +322,7 @@ export function buildAIAnswerPages(answer, citationLines) {
     if (last.description.length + citations.length + 32 <= PAGE_CHAR_LIMIT) {
         last.description = `${last.description}\n\n**Citations**\n\n${citations}`;
     } else {
+        // Pack citations page(s) entry by entry so links never get split.
         const entries = citations.split('\n\n');
         let pageText = '';
         for (const entry of entries) {

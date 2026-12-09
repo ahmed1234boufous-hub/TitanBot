@@ -1,9 +1,8 @@
 /**
  * Prefix command restrictions — dashboard and advanced setup flows stay slash-only.
  *
- * NOTE: the command loader registers every command under a module-prefixed
- * name (e.g. /core-help, /community-apply), so both the bare and the
- * prefixed forms are listed below.
+ * Commands keep their bare names (/help, /embedbuilder, /configwizard), so
+ * only the bare forms are listed below.
  */
 
 /** Top-level commands that cannot be invoked via prefix at all. */
@@ -13,12 +12,7 @@ export const SLASH_ONLY_COMMANDS = new Set([
   'embedbuilder',
   'wipedata',
   'apply',
-  // module-prefixed equivalents
-  'core-configwizard',
-  'core-help',
-  'tools-embedbuilder',
-  'utility-wipedata',
-  'community-apply',
+  'ask',
 ]);
 
 /** Subcommands blocked for every command when invoked via prefix. */
@@ -45,7 +39,6 @@ export const COMMAND_BLOCKED_SUBCOMMANDS = {
   ]),
   birthday: new Set(['setchannel']),
   report: new Set(['setchannel']),
-  'utility-report': new Set(['setchannel']),
 };
 
 function collectSubcommandNames(commandJson) {
@@ -107,7 +100,7 @@ export function getPrefixRestriction(command, args, resolveSubcommandAlias) {
   const allSubcommandNames = collectSubcommandNames(commandJson);
   const allSubcommandsBlocked =
     allSubcommandNames.length > 0 &&
-    allSubcommandNames.every((name) => isSubcommandBlocked(commandName, name));
+    allSubcommandsNames.every((name) => isSubcommandBlocked(commandName, name));
 
   if (allSubcommandsBlocked) {
     return { blocked: true, reason: 'This command is only available as a slash command.' };
