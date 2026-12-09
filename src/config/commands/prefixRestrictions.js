@@ -100,7 +100,7 @@ export function getPrefixRestriction(command, args, resolveSubcommandAlias) {
   const allSubcommandNames = collectSubcommandNames(commandJson);
   const allSubcommandsBlocked =
     allSubcommandNames.length > 0 &&
-    allSubcommandsNames.every((name) => isSubcommandBlocked(commandName, name));
+    allSubcommandNames.every((name) => isSubcommandBlocked(commandName, name));
 
   if (allSubcommandsBlocked) {
     return { blocked: true, reason: 'This command is only available as a slash command.' };
