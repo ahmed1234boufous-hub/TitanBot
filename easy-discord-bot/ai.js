@@ -6,25 +6,31 @@
  * disclaimer, and ⬅️ / ➡️ page buttons.
  *
  * Works with any OpenAI-compatible chat API:
- *   GLM (Z.ai), OpenAI, Groq, OpenRouter, DeepSeek, local LLM gateways, ...
+ *   Gemini (Google), GLM (Z.ai), OpenAI, Groq, OpenRouter, DeepSeek, ...
  *
- * GLM (Z.ai) is the zero-config default: just paste your GLM key into
- * Railway → Variables as GLM_API_KEY and restart. The GLM endpoint (the
- * international api.z.ai and open.bigmodel.cn endpoints are tried in turn
- * until the key is accepted) and model (glm-5.3-flash) are picked
- * automatically. The !glm command is a shortcut for !ask wired to the
- * same engine.
+ * Google Gemini is the easiest free option: paste your Gemini key (from
+ * aistudio.google.com, starts with "AIza") into Railway → Variables as
+ * GEMINI_API_KEY and restart. Model gemini-2.5-flash and Google's
+ * OpenAI-compatible endpoint are picked automatically.
+ *
+ * GLM (Z.ai) works the same way: paste GLM_API_KEY and the GLM endpoint
+ * (international api.z.ai and open.bigmodel.cn are tried in turn until the
+ * key is accepted) and model (glm-5.3-flash) are picked automatically.
+ * The !glm command is a shortcut for !ask wired to the same engine.
  *
  * Configuration (all optional except a key):
+ *   GEMINI_API_KEY    Google Gemini API key (GOOGLE_API_KEY also works)
  *   GLM_API_KEY       GLM (Z.ai / Zhipu) API key — used automatically
  *                     (GLM_KEY, ZHIPU_API_KEY and ZHIPU_KEY also work)
  *   AI_API_KEY        any OpenAI-compatible API key (a Zhipu-style key
- *                     "<id>.<secret>" is detected and routed to GLM too;
- *                     OPENAI_API_KEY is accepted as a last-resort alias)
- *   AI_PROVIDER       force provider when several keys exist ('glm', 'openai')
- *   AI_BASE_URL       default: GLM endpoints when GLM is used (both tried),
+ *                     "<id>.<secret>" routes to GLM and an "AIza..." key
+ *                     routes to Gemini automatically; OPENAI_API_KEY is
+ *                     accepted as a last-resort alias)
+ *   AI_PROVIDER       force provider when several keys exist ('gemini', 'glm', 'openai')
+ *   AI_BASE_URL       default: Gemini/GLM endpoints when those are used,
  *                     otherwise https://api.openai.com/v1
- *   AI_MODEL          default: glm-5.3-flash (GLM) or gpt-4o-mini
+ *   AI_MODEL          default: gemini-2.5-flash (Gemini), glm-5.3-flash (GLM)
+ *                     or gpt-4o-mini
  *                     GLM alternatives: glm-5.4, glm-5.3, glm-5.2,
  *                     glm-5-turbo, glm-4-flash (bigmodel.cn free tier)
  *   AI_MAX_TOKENS     default 1200
@@ -73,9 +79,30 @@ const DEFAULT_SYSTEM_PROMPT = [
 
 const lastAsk = new Map(); // userId -> timestamp, simple anti-spam cooldown
 
-function glmKey() {
-  return process.env.GLM_API_KEY || process.env.ZHIPU_API_KEY || process.env.GLM_KEY || process.env.ZHIPU_KEY || '';
+// Keys are pasted by hand into Railway Variables or .env — tolerate the usual
+// paste accidents (surrounding quotes, stray spaces, embedded newlines)
+// before the key is ever sent, since those all produce a 401 "invalid key".
+function cleanKey(raw) {
+  let key = String(raw ?? '').replace(/\s+/g, ''); // strip spaces AND newlines
+  // strip one layer of symmetric surrounding quotes ("key", 'key', `key`)
+  const quoted = key.match(/^(["'`])(.*)\1$/);
+  if (quoted) key = quoted[2];
+  return key;
 }
+
+function glmKey() {
+  return cleanKey(process.env.GLM_API_KEY || process.env.ZHIPU_API_KEY || process.env.GLM_KEY || process.env.ZHIPU_KEY || '');
+}
+
+// Google Gemini: GEMINI_API_KEY (GOOGLE_API_KEY also works). Gemini keys
+// start with "AIza..." and are served through Google's OpenAI-compatible
+// endpoint, so they ride the same chat/completions code path.
+function geminiKey() {
+  return cleanKey(process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '');
+}
+
+const GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/openai';
+const GEMINI_DEFAULT_MODEL = 'gemini-2.5-flash';
 
 // Zhipu (GLM) keys look like "<32-hex id>.<secret>", unlike OpenAI's "sk-...".
 function looksLikeGlmKey(key) {
@@ -86,19 +113,31 @@ function isGlmProvider() {
   const forced = (process.env.AI_PROVIDER || '').trim().toLowerCase();
   if (forced === 'glm') return true;
   if (forced) return false;
-  if (process.env.AI_BASE_URL && !process.env.AI_BASE_URL.includes('bigmodel')) return false;
-  if (glmKey() && !process.env.AI_API_KEY) return true;
-  return looksLikeGlmKey(process.env.AI_API_KEY || process.env.OPENAI_API_KEY || '');
+  if (process.env.AI_BASE_URL && !process.env.AI_BASE_URL.includes('bigmodel') && !process.env.AI_BASE_URL.includes('z.ai')) return false;
+  if (glmKey() && !cleanKey(process.env.AI_API_KEY)) return true;
+  return looksLikeGlmKey(cleanKey(process.env.AI_API_KEY || process.env.OPENAI_API_KEY || ''));
+}
+
+function isGeminiProvider() {
+  const forced = (process.env.AI_PROVIDER || '').trim().toLowerCase();
+  if (forced === 'gemini' || forced === 'google') return true;
+  if (forced) return false;
+  if (process.env.AI_BASE_URL && !process.env.AI_BASE_URL.includes('generativelanguage')) return false;
+  if (geminiKey()) return true;
+  return cleanKey(process.env.AI_API_KEY || '').startsWith('AIza');
 }
 
 function aiConfig() {
-  const isGlm = isGlmProvider();
-  const apiKey = process.env.AI_API_KEY || glmKey() || process.env.OPENAI_API_KEY || '';
+  const isGemini = isGeminiProvider();
+  const isGlm = !isGemini && isGlmProvider();
+  const apiKey = isGemini
+    ? (geminiKey() || cleanKey(process.env.AI_API_KEY))
+    : cleanKey(process.env.AI_API_KEY) || glmKey() || cleanKey(process.env.OPENAI_API_KEY) || '';
   return {
     apiKey,
-    provider: isGlm ? 'glm' : 'openai-compatible',
-    baseUrl: (process.env.AI_BASE_URL || (isGlm ? GLM_ENDPOINTS[0] : 'https://api.openai.com/v1')).replace(/\/+$/, ''),
-    model: process.env.AI_MODEL || (isGlm ? GLM_DEFAULT_MODEL : 'gpt-4o-mini'),
+    provider: isGemini ? 'gemini' : (isGlm ? 'glm' : 'openai-compatible'),
+    baseUrl: (process.env.AI_BASE_URL || (isGemini ? GEMINI_BASE_URL : (isGlm ? GLM_ENDPOINTS[0] : 'https://api.openai.com/v1'))).replace(/\/+$/, ''),
+    model: process.env.AI_MODEL || (isGemini ? GEMINI_DEFAULT_MODEL : (isGlm ? GLM_DEFAULT_MODEL : 'gpt-4o-mini')),
     systemPrompt: process.env.AI_SYSTEM_PROMPT || DEFAULT_SYSTEM_PROMPT,
     maxTokens: Number(process.env.AI_MAX_TOKENS || 1200),
     timeoutMs: Number(process.env.AI_TIMEOUT_MS || 60000),
@@ -107,7 +146,7 @@ function aiConfig() {
 }
 
 function isAIEnabled() {
-  return Boolean(process.env.AI_API_KEY || glmKey() || process.env.OPENAI_API_KEY);
+  return Boolean(geminiKey() || process.env.AI_API_KEY || glmKey() || process.env.OPENAI_API_KEY);
 }
 
 // Base URLs to try for this config. A GLM key without an explicit
@@ -150,6 +189,14 @@ async function requestChat(baseUrl, cfg, question, sendThinking) {
       } catch (_) { /* keep empty */ }
       const error = new Error(`API returned ${response.status}${detail ? `: ${detail}` : ''}`);
       error.statusCode = response.status;
+      // Honor the server's Retry-After (seconds or a date) for 429s.
+      if (response.status === 429) {
+        const retryAfter = response.headers.get('retry-after');
+        const seconds = retryAfter && !Number.isNaN(Number(retryAfter))
+          ? Number(retryAfter)
+          : retryAfter ? Math.max(0, (new Date(retryAfter).getTime() - Date.now()) / 1000) : null;
+        error.retryAfterMs = seconds === null ? null : Math.min(60000, Math.max(500, seconds * 1000));
+      }
       throw error;
     }
 
@@ -174,10 +221,29 @@ async function askAI(question) {
 
   const urls = baseUrlsFor(cfg);
   let lastError = null;
+  // 429 = rate limited: pause (server's Retry-After, or short backoff) and
+  // retry a few times instead of failing the user's question outright.
+  const MAX_429_RETRIES = Number(process.env.AI_429_RETRIES || 3);
+  let fourTwoNines = 0;
   for (let i = 0; i < urls.length; i += 1) {
     for (const withThinking of (useThinkingToggle ? [true, false] : [false])) {
       try {
-        const answer = await requestChat(urls[i], cfg, question, withThinking);
+        let answer = null;
+        for (;;) {
+          try {
+            answer = await requestChat(urls[i], cfg, question, withThinking);
+            break;
+          } catch (rateError) {
+            if (rateError.statusCode === 429 && fourTwoNines < MAX_429_RETRIES) {
+              fourTwoNines += 1;
+              const waitMs = rateError.retryAfterMs ?? 2000 * fourTwoNines;
+              console.warn(`AI rate limited (429); retry ${fourTwoNines}/${MAX_429_RETRIES} in ${waitMs}ms`);
+              await new Promise((resolve) => setTimeout(resolve, waitMs));
+              continue;
+            }
+            throw rateError;
+          }
+        }
         if (cfg.provider === 'glm' && !process.env.AI_BASE_URL) glmEndpointIndex = i;
         return answer;
       } catch (error) {
@@ -186,13 +252,30 @@ async function askAI(question) {
         // retry once without it before giving up on this endpoint.
         if (withThinking && error.statusCode === 400) continue;
         // 401/403 = wrong platform for this key, 404 = wrong endpoint path —
-        // worth trying the next GLM endpoint. Other errors (429, 5xx, model
+        // worth trying the next GLM endpoint. Other errors (5xx, model
         // errors, timeouts) are real and should surface immediately.
         const retryable = [401, 403, 404].includes(error.statusCode);
         if (!retryable) throw error;
         break;
       }
     }
+  }
+  // Both platforms rejected the key, or a single configured endpoint did.
+  // Turn the bare "API returned 401" into a diagnosis the user can act on.
+  if ([401, 403].includes(lastError?.statusCode)) {
+    const shown = cleanKey(cfg.apiKey);
+    const masked = shown ? `${shown.slice(0, 6)}…${shown.slice(-4)} (len ${shown.length})` : '(empty)';
+    const platHint = shown && !looksLikeGlmKey(shown) && !shown.startsWith('sk-')
+      ? '\n• The key does not look like a GLM key (expected `<hex-id>.<secret>`) — is it from another provider?'
+      : '';
+    const err = new Error(
+      `The API rejected the key (401). Sent key: ${masked}` +
+      `\n• GLM has TWO platforms with SEPARATE keys: z.ai (GLM_API_KEY from z.ai) and bigmodel.cn (ZHIPU_API_KEY from bigmodel.cn). A key from one does NOT work on the other.` +
+      `${platHint}` +
+      `\n• Check for extra quotes, spaces, or a half-pasted key in Railway → Variables (GLM_API_KEY), then restart.`
+    );
+    err.statusCode = lastError.statusCode;
+    throw err;
   }
   throw lastError;
 }
@@ -369,11 +452,18 @@ async function sendAIAnswer({ message, question }) {
         .setDescription([
           'Add one of these keys and restart the bot:',
           '',
-          '**GLM (Z.ai) — easiest**',
+          '**Google Gemini — free tier**',
+          '```env',
+          'GEMINI_API_KEY=your-gemini-key',
+          '```',
+          '→ Get a free key at aistudio.google.com (keys start with "AIza").',
+          'Model **gemini-2.5-flash** is used automatically (change with AI_MODEL).',
+          '',
+          '**GLM (Z.ai)**',
           '```env',
           'GLM_API_KEY=your-glm-key',
           '```',
-          '→ GLM is then used automatically (model **glm-5.3-flash**, change it with AI_MODEL).',
+          '→ Model **glm-5.3-flash** is used automatically (needs balance on the GLM account).',
           '',
           '**Any OpenAI-compatible API**',
           '```env',
