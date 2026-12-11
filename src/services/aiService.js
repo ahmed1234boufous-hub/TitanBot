@@ -1,16 +1,11 @@
-// aiService.js — TitanBot AI answers, powered by the GLM (Z.ai) API key you
-// paste into Railway → Variables (or any OpenAI-compatible provider).
+// aiService.js — TitanBot AI answers, powered by your Gemini API key.
 //
-// Zero-config GLM: set GLM_API_KEY (recommended — the key from z.ai /
-// bigmodel.cn) and the endpoints (https://api.z.ai/api/paas/v4, falling back
-// to https://open.bigmodel.cn/api/paas/v4) and model (glm-5.3-flash) are
-// picked automatically. Aliases accepted: GLM_KEY, ZHIPU_API_KEY, ZHIPU_KEY.
-// A Zhipu-style key ("<id>.<secret>") pasted into AI_API_KEY or
-// OPENAI_API_KEY is detected and routed to GLM too. Any other provider works
-// with AI_API_KEY + AI_BASE_URL (+ AI_MODEL).
-//
-// Optional tuning: AI_MAX_TOKENS (1200), AI_TIMEOUT_MS (60000),
-// AI_COOLDOWN_MS (4000), AI_SYSTEM_PROMPT, AI_PROVIDER ('glm' to force).
+// One key is all you need: GEMINI_API_KEY (free from
+// https://aistudio.google.com/apikey, starts with "AIza"). Set it in
+// Railway → Variables (or .env locally) and the model
+// (gemini-2.5-flash) and Google's OpenAI-compatible endpoint are used
+// automatically. Optional tuning: AI_MODEL, AI_MAX_TOKENS, AI_TIMEOUT_MS,
+// AI_SYSTEM_PROMPT, AI_429_RETRIES.
 
 import { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, ComponentType } from 'discord.js';
 import { logger } from '../utils/logger.js';
@@ -20,16 +15,8 @@ const RED = '#ED4245';
 const PAGE_CHAR_LIMIT = 3600;
 const COLLECTOR_MS = 5 * 60 * 1000;
 
-// GLM is served from two OpenAI-compatible platforms; both accept the
-// "<id>.<secret>" Zhipu-style keys. They are tried in turn until the key is
-// accepted, and the working one is remembered for later requests.
-const GLM_ENDPOINTS = [
-    'https://api.z.ai/api/paas/v4',
-    'https://open.bigmodel.cn/api/paas/v4',
-];
-const GLM_DEFAULT_MODEL = 'glm-5.3-flash';
-
-let glmEndpointIndex = null; // memoized after the first successful request
+const GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/openai';
+const GEMINI_DEFAULT_MODEL = 'gemini-2.5-flash';
 
 const DEFAULT_SYSTEM_PROMPT = [
     'You are TitanBot, the server\'s AI assistant. Give accurate, well-structured answers.',
@@ -50,77 +37,56 @@ const DEFAULT_SYSTEM_PROMPT = [
     '- One entry per line, real URLs only. If there are no sources, omit the citations block entirely.',
 ].join('\n');
 
-function glmKey() {
-    return process.env.GLM_API_KEY || process.env.ZHIPU_API_KEY || process.env.GLM_KEY || process.env.ZHIPU_KEY || '';
+// Keys are pasted by hand into Railway Variables or .env — strip the usual
+// paste accidents (quotes, spaces, newlines) before the key is ever sent.
+function cleanKey(raw) {
+    let key = String(raw ?? '').replace(/\s+/g, '');
+    const quoted = key.match(/^(["'`])(.*)\1$/);
+    if (quoted) key = quoted[2];
+    return key;
 }
 
-// Zhipu (GLM) keys look like "<32-hex id>.<secret>", unlike OpenAI's "sk-...".
-function looksLikeGlmKey(key) {
-    return /^[0-9a-f]{16,}\./i.test(String(key || ''));
-}
-
-function isGlmProvider() {
-    const forced = (process.env.AI_PROVIDER || '').trim().toLowerCase();
-    if (forced === 'glm') return true;
-    if (forced) return false;
-    if (process.env.AI_BASE_URL && !process.env.AI_BASE_URL.includes('bigmodel') && !process.env.AI_BASE_URL.includes('z.ai')) return false;
-    if (glmKey() && !process.env.AI_API_KEY) return true;
-    return looksLikeGlmKey(process.env.AI_API_KEY || process.env.OPENAI_API_KEY || '');
+function geminiKey() {
+    return cleanKey(process.env.GEMINI_API_KEY || '');
 }
 
 function aiConfig() {
-    const isGlm = isGlmProvider();
-    const apiKey = process.env.AI_API_KEY || glmKey() || process.env.OPENAI_API_KEY || '';
     return {
-        apiKey,
-        provider: isGlm ? 'glm' : 'openai-compatible',
-        baseUrl: (process.env.AI_BASE_URL || (isGlm ? GLM_ENDPOINTS[0] : 'https://api.openai.com/v1')).replace(/\/+$/, ''),
-        model: process.env.AI_MODEL || (isGlm ? GLM_DEFAULT_MODEL : 'gpt-4o-mini'),
+        apiKey: geminiKey(),
+        provider: 'gemini',
+        baseUrl: GEMINI_BASE_URL,
+        model: process.env.AI_MODEL || GEMINI_DEFAULT_MODEL,
         systemPrompt: process.env.AI_SYSTEM_PROMPT || DEFAULT_SYSTEM_PROMPT,
         maxTokens: Number(process.env.AI_MAX_TOKENS || 1200),
         timeoutMs: Number(process.env.AI_TIMEOUT_MS || 60000),
-        cooldownMs: Number(process.env.AI_COOLDOWN_MS || 4000),
     };
 }
 
-/** True when an API key is configured (GLM or any OpenAI-compatible provider). */
+/** True when a Gemini API key is configured. */
 export function isAIEnabled() {
-    return Boolean(process.env.AI_API_KEY || glmKey() || process.env.OPENAI_API_KEY);
+    return Boolean(geminiKey());
 }
 
 /** Human-readable setup help for the "AI is not configured" embed. */
 export function aiSetupLines() {
     return [
-        'Add one of these keys and restart the bot:',
+        'Add your free Gemini key and restart the bot:',
         '',
-        '**GLM (Z.ai) — easiest**',
         '```env',
-        'GLM_API_KEY=your-glm-key',
+        'GEMINI_API_KEY=your-gemini-key',
         '```',
-        '→ GLM is then used automatically (model **glm-5.3-flash**, change it with AI_MODEL).',
-        '',
-        '**Any OpenAI-compatible API**',
-        '```env',
-        'AI_API_KEY=your-key',
-        'AI_BASE_URL=https://api.openai.com/v1',
-        'AI_MODEL=gpt-4o-mini',
-        '```',
+        '→ Get one at **aistudio.google.com/apikey** (keys start with "AIza").',
+        'Model **gemini-2.5-flash** is used automatically (change it with AI_MODEL).',
         '',
         '**Where:** Railway → your service → **Variables** (or `.env` locally).',
     ].join('\n');
 }
 
-function baseUrlsFor(cfg) {
-    if (process.env.AI_BASE_URL || cfg.provider !== 'glm') return [cfg.baseUrl];
-    if (glmEndpointIndex !== null) return [GLM_ENDPOINTS[glmEndpointIndex]];
-    return GLM_ENDPOINTS.slice();
-}
-
-async function requestChat(baseUrl, cfg, question, sendThinking) {
+async function requestChat(cfg, question) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), cfg.timeoutMs);
     try {
-        const response = await fetch(`${baseUrl}/chat/completions`, {
+        const response = await fetch(`${cfg.baseUrl}/chat/completions`, {
             method: 'POST',
             signal: controller.signal,
             headers: {
@@ -130,9 +96,6 @@ async function requestChat(baseUrl, cfg, question, sendThinking) {
             body: JSON.stringify({
                 model: cfg.model,
                 max_tokens: cfg.maxTokens,
-                // GLM 4.5+/5.x think by default; a Discord bot wants fast,
-                // direct answers, and reasoning tokens would eat the budget.
-                ...(sendThinking ? { thinking: { type: 'disabled' } } : {}),
                 messages: [
                     { role: 'system', content: cfg.systemPrompt },
                     { role: 'user', content: question },
@@ -148,8 +111,13 @@ async function requestChat(baseUrl, cfg, question, sendThinking) {
             } catch {
                 // keep detail empty
             }
-            const error = new Error(`API returned ${response.status}${detail ? `: ${detail}` : ''}`);
+            const error = new Error(`Gemini API returned ${response.status}${detail ? `: ${detail}` : ''}`);
             error.statusCode = response.status;
+            if (response.status === 429) {
+                const retryAfter = response.headers.get('retry-after');
+                const seconds = retryAfter && !Number.isNaN(Number(retryAfter)) ? Number(retryAfter) : null;
+                error.retryAfterMs = seconds === null ? null : Math.min(60000, Math.max(500, seconds * 1000));
+            }
             throw error;
         }
 
@@ -160,43 +128,46 @@ async function requestChat(baseUrl, cfg, question, sendThinking) {
     }
 }
 
-/** Ask the configured AI provider for an answer. Throws on failure. */
+/** Ask Gemini for an answer. Throws on failure. */
 export async function askAI(question) {
     const cfg = aiConfig();
     if (!cfg.apiKey) {
-        throw new Error('No AI key set. Add GLM_API_KEY (or AI_API_KEY) to your .env file or Railway Variables, then restart.');
+        throw new Error('Missing GEMINI_API_KEY. Get a free key at https://aistudio.google.com/apikey, add it in Railway → Variables, then restart.');
     }
     if (typeof fetch !== 'function') {
         throw new Error('This Node.js version has no fetch(). Deploy on Node 18+.');
     }
 
-    // GLM 4.5+/5.x models accept a "thinking" toggle; older ones do not.
-    const useThinkingToggle = /glm-(4\.5|4\.6|4\.7|5)/i.test(cfg.model);
-
-    const urls = baseUrlsFor(cfg);
-    let lastError = null;
-    for (let i = 0; i < urls.length; i += 1) {
-        for (const withThinking of (useThinkingToggle ? [true, false] : [false])) {
-            try {
-                const answer = await requestChat(urls[i], cfg, question, withThinking);
-                if (cfg.provider === 'glm' && !process.env.AI_BASE_URL) glmEndpointIndex = i;
-                return answer;
-            } catch (error) {
-                lastError = error;
-                // A 400 can mean this GLM platform rejects the "thinking"
-                // toggle — retry once without it before giving up on this
-                // endpoint.
-                if (withThinking && error.statusCode === 400) continue;
-                // 401/403 = wrong platform for this key, 404 = wrong
-                // endpoint path — worth trying the next GLM endpoint. Other
-                // errors (429, 5xx, model errors, timeouts) are real.
-                const retryable = [401, 403, 404].includes(error.statusCode);
-                if (!retryable) throw error;
-                break;
+    // 429 = rate limited: pause (server's Retry-After, or short backoff) and
+    // retry a few times instead of failing the user's question outright.
+    const MAX_429_RETRIES = Number(process.env.AI_429_RETRIES || 3);
+    let fourTwoNines = 0;
+    for (;;) {
+        try {
+            const answer = await requestChat(cfg, question);
+            if (!answer) throw new Error('Gemini returned an empty answer.');
+            return answer;
+        } catch (error) {
+            if (error.statusCode === 429 && fourTwoNines < MAX_429_RETRIES) {
+                fourTwoNines += 1;
+                const waitMs = error.retryAfterMs ?? 2000 * fourTwoNines;
+                logger.warn(`Gemini rate limited (429); retry ${fourTwoNines}/${MAX_429_RETRIES} in ${waitMs}ms`);
+                await new Promise((resolve) => setTimeout(resolve, waitMs));
+                continue;
             }
+            if (error.statusCode === 401 || error.statusCode === 403) {
+                const shown = cfg.apiKey;
+                const masked = shown ? `${shown.slice(0, 6)}…${shown.slice(-4)} (len ${shown.length})` : '(empty)';
+                const friendly = new Error(
+                    `The Gemini API rejected the key (sent: ${masked}). ` +
+                    'Check GEMINI_API_KEY in Railway → Variables for extra quotes, spaces, or a half-pasted key, then restart.',
+                );
+                friendly.statusCode = error.statusCode;
+                throw friendly;
+            }
+            throw error;
         }
     }
-    throw lastError;
 }
 
 // ---------------------------------------------------------------- formatting
