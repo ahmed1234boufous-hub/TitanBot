@@ -58,7 +58,7 @@ function getGuildConfig(guildId) {
 }
 
 client.once('ready', () => {
-  console.log(`Logged in as ${client.user.tag}${isAIEnabled() ? ' | AI answers: on' : ' | AI answers: off (set GLM_API_KEY or AI_API_KEY)'}`);
+  console.log(`Logged in as ${client.user.tag}${isAIEnabled() ? ' | AI answers: on' : ' | AI answers: off (set GEMINI_API_KEY)'}`);
   client.user.setPresence({ activities: [{ name: `${PREFIX}help | easy bot`, type: 0 }], status: 'online' });
 });
 
