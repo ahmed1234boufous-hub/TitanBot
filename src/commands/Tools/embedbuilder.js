@@ -1133,7 +1133,7 @@ async function handleJsonImport(selectInteraction, rootInteraction, state) {
                     .setStyle(TextInputStyle.Paragraph)
                     .setRequired(true)
                     .setMaxLength(4000)
-                    .setPlaceholder('{"title": "Welcome!", "description": "Hello **world**", "color": "#F1C40F", "fields": [...]} — Components V2 code works too'),
+                    .setPlaceholder('{"title": "Welcome!", "description": "Hello **world**", "color": "#F1C40F"}'),
             ),
         );
 
