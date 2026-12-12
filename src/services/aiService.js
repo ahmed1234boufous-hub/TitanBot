@@ -2,10 +2,19 @@
 //
 // One key is all you need: GEMINI_API_KEY (free from
 // https://aistudio.google.com/apikey, starts with "AIza"). Set it in
-// Railway → Variables (or .env locally) and the model
-// (gemini-2.5-flash) and Google's OpenAI-compatible endpoint are used
-// automatically. Optional tuning: AI_MODEL, AI_MAX_TOKENS, AI_TIMEOUT_MS,
-// AI_SYSTEM_PROMPT, AI_429_RETRIES.
+// Railway → Variables (or .env locally) and the model and Google's
+// OpenAI-compatible endpoint are used automatically.
+//
+// Google regularly renames/retires Gemini models (e.g. gemini-2.5-flash was
+// deprecated in Dec 2026). Instead of hard-failing with a 404, the service:
+//   1. uses the rolling alias "gemini-flash-latest" by default;
+//   2. cleans AI_MODEL values (strips quotes / "models/" prefix);
+//   3. on 404 / "unexpected model name format", lists the models the key
+//      can actually use (GET /v1beta/openai/models) and retries once with
+//      the best available model. The discovered model is cached for the
+//      process lifetime.
+// Optional tuning: AI_MODEL, AI_MAX_TOKENS, AI_TIMEOUT_MS, AI_SYSTEM_PROMPT,
+// AI_429_RETRIES.
 
 import { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, ComponentType } from 'discord.js';
 import { logger } from '../utils/logger.js';
@@ -16,7 +25,7 @@ const PAGE_CHAR_LIMIT = 3600;
 const COLLECTOR_MS = 5 * 60 * 1000;
 
 const GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/openai';
-const GEMINI_DEFAULT_MODEL = 'gemini-2.5-flash';
+const GEMINI_DEFAULT_MODEL = 'gemini-flash-latest';
 
 const DEFAULT_SYSTEM_PROMPT = [
     'You are TitanBot, the server\'s AI assistant. Give accurate, well-structured answers.',
@@ -50,12 +59,27 @@ function geminiKey() {
     return cleanKey(process.env.GEMINI_API_KEY || '');
 }
 
+// AI_MODEL suffers the same paste accidents as keys ("gemini-2.5-flash" with
+// quotes, "models/gemini-2.5-flash", trailing spaces). A malformed model
+// name makes Google return 400 "unexpected model name format", and leftover
+// non-Gemini names (glm-*, gpt-*) are always 404 — both are ignored in favor
+// of the default.
+function cleanModel(raw) {
+    let model = String(raw ?? '').trim().replace(/\s+/g, '');
+    const quoted = model.match(/^(["'`])(.*)\1$/);
+    if (quoted) model = quoted[2];
+    if (model.toLowerCase().startsWith('models/')) model = model.slice(7);
+    if (!/^[A-Za-z0-9._-]+$/.test(model)) return null;
+    if (!/^(gemini|gemma|learnlm)/i.test(model)) return null;
+    return model;
+}
+
 function aiConfig() {
     return {
         apiKey: geminiKey(),
         provider: 'gemini',
         baseUrl: GEMINI_BASE_URL,
-        model: process.env.AI_MODEL || GEMINI_DEFAULT_MODEL,
+        model: cleanModel(process.env.AI_MODEL) || GEMINI_DEFAULT_MODEL,
         systemPrompt: process.env.AI_SYSTEM_PROMPT || DEFAULT_SYSTEM_PROMPT,
         maxTokens: Number(process.env.AI_MAX_TOKENS || 1200),
         timeoutMs: Number(process.env.AI_TIMEOUT_MS || 60000),
@@ -76,7 +100,7 @@ export function aiSetupLines() {
         'GEMINI_API_KEY=your-gemini-key',
         '```',
         '→ Get one at **aistudio.google.com/apikey** (keys start with "AIza").',
-        'Model **gemini-2.5-flash** is used automatically (change it with AI_MODEL).',
+        'The newest **Gemini Flash** model is picked automatically (override with AI_MODEL).',
         '',
         '**Where:** Railway → your service → **Variables** (or `.env` locally).',
     ].join('\n');
@@ -105,14 +129,22 @@ async function requestChat(cfg, question) {
 
         if (!response.ok) {
             let detail = '';
+            let raw = '';
             try {
-                const body = await response.json();
-                detail = body?.error?.message || JSON.stringify(body).slice(0, 300);
+                raw = await response.text();
+                try {
+                    const body = JSON.parse(raw);
+                    // Google sometimes wraps errors in an array: [{ "error": ... }]
+                    detail = body?.error?.message || (Array.isArray(body) ? body[0]?.error?.message : '') || JSON.stringify(body).slice(0, 300);
+                } catch {
+                    detail = raw.slice(0, 300);
+                }
             } catch {
                 // keep detail empty
             }
             const error = new Error(`Gemini API returned ${response.status}${detail ? `: ${detail}` : ''}`);
             error.statusCode = response.status;
+            error.detail = detail || '';
             if (response.status === 429) {
                 const retryAfter = response.headers.get('retry-after');
                 const seconds = retryAfter && !Number.isNaN(Number(retryAfter)) ? Number(retryAfter) : null;
@@ -128,10 +160,79 @@ async function requestChat(cfg, question) {
     }
 }
 
+// ── model discovery ──────────────────────────────────────────────────────────
+// Models that cannot serve chat completions (embeddings, images, audio, ...).
+const NON_CHAT_MODEL = /(embedding|embed$|imagen|-image|nano.?banana|tts|veo|lyria|aqa$|live|robotics|computer-use|guard|moderation|learnlm|robotics|distil|grammarly)/i;
+
+function versionOf(id) {
+    const match = String(id).match(/(\d+(?:\.\d+)?)/g);
+    if (!match) return [0, 0];
+    return match.map(Number).slice(0, 3);
+}
+
+function newer(a, b) {
+    for (let i = 0; i < 3; i += 1) {
+        const av = a[i] ?? 0;
+        const bv = b[i] ?? 0;
+        if (av !== bv) return av > bv;
+    }
+    return false;
+}
+
+// Pick the best chat model from the ids the key can actually use:
+// a rolling "-latest" flash alias beats everything (it never breaks),
+// then the newest numbered flash, then flash-lite aliases, then the newest
+// numbered model of any Gemini family.
+export function pickBestModel(ids) {
+    const clean = [...new Set((ids || []).map((id) => String(id || '').replace(/^models\//, '').trim()).filter(Boolean))]
+        .filter((id) => /^gemini/i.test(id))
+        .filter((id) => !NON_CHAT_MODEL.test(id));
+
+    if (!clean.length) return null;
+
+    const flashLatest = clean.find((id) => /^gemini-flash-latest$/i.test(id));
+    if (flashLatest) return flashLatest;
+
+    const flash = clean.filter((id) => /flash/i.test(id) && !/lite/i.test(id));
+    const flashLite = clean.filter((id) => /flash/i.test(id) && /lite/i.test(id));
+    const others = clean.filter((id) => !/flash/i.test(id));
+
+    const bestVersioned = (list) => list.reduce((best, id) => (newer(versionOf(id), versionOf(best)) ? id : best), list[0]);
+
+    if (flash.length) return bestVersioned(flash);
+    if (flashLite.length) return bestVersioned(flashLite);
+    if (others.length) return bestVersioned(others);
+    return null;
+}
+
+// Cached for the process lifetime — Google renames models rarely, but every
+// 404 costs the user a failed question, so once we know a working model we
+// stick to it.
+let discoveredModelCache = null;
+
+// Ask Google which models this key can use (OpenAI-compatible list endpoint).
+// Returns the best model id, or null when the list is unusable.
+async function discoverModel(cfg) {
+    try {
+        const response = await fetch(`${cfg.baseUrl}/models`, {
+            headers: { Authorization: `Bearer ${cfg.apiKey}` },
+            signal: AbortSignal.timeout(cfg.timeoutMs),
+        });
+        if (!response.ok) return null;
+        const body = await response.json();
+        const list = Array.isArray(body) ? body : body?.data;
+        if (!Array.isArray(list)) return null;
+        const ids = list.map((m) => m?.id).filter(Boolean);
+        const best = pickBestModel(ids);
+        return best;
+    } catch {
+        return null;
+    }
+}
+
 /** Ask Gemini for an answer. Throws on failure. */
 export async function askAI(question) {
     const cfg = aiConfig();
-    let requestCfg = cfg;
     if (!cfg.apiKey) {
         throw new Error('Missing GEMINI_API_KEY. Get a free key at https://aistudio.google.com/apikey, add it in Railway → Variables, then restart.');
     }
@@ -139,19 +240,25 @@ export async function askAI(question) {
         throw new Error('This Node.js version has no fetch(). Deploy on Node 18+.');
     }
 
+    if (discoveredModelCache) {
+        cfg.model = discoveredModelCache;
+    }
+
     // 429 = rate limited: pause (server's Retry-After, or short backoff) and
     // retry a few times instead of failing the user's question outright.
     const MAX_429_RETRIES = Number(process.env.AI_429_RETRIES || 3);
     let fourTwoNines = 0;
 
-    // 404 = the model name does not exist on the Gemini endpoint — almost
-    // always an AI_MODEL variable left over from the GLM era (e.g.
-    // "glm-5.3-flash"). Retry once with the known-good default model.
-    let modelFellBack = false;
+    // 404 = the model name does not exist for this key (Google deprecated
+    // gemini-2.5-flash in Dec 2026, for example); 400 "unexpected model
+    // name format" = a malformed model reached the API. Both are solved the
+    // same way: list the models this key can use and retry once with the
+    // best one.
+    let modelRecovered = false;
 
     for (;;) {
         try {
-            const answer = await requestChat(requestCfg, question);
+            const answer = await requestChat(cfg, question);
             if (!answer) throw new Error('Gemini returned an empty answer.');
             return answer;
         } catch (error) {
@@ -172,24 +279,35 @@ export async function askAI(question) {
                 friendly.statusCode = error.statusCode;
                 throw friendly;
             }
-            if (error.statusCode === 404 && !modelFellBack && cfg.model !== GEMINI_DEFAULT_MODEL) {
-                modelFellBack = true;
-                logger.warn(
-                    `Gemini API returned 404 for model "${cfg.model}" (likely a leftover AI_MODEL value). ` +
-                    `Retrying once with ${GEMINI_DEFAULT_MODEL}. Remove AI_MODEL from Railway → Variables to fix this permanently.`,
-                );
-                requestCfg = { ...requestCfg, model: GEMINI_DEFAULT_MODEL };
-                continue;
-            }
-            if (error.statusCode === 404) {
+            const badModel = error.statusCode === 404
+                || (error.statusCode === 400 && /unexpected model name format/i.test(error.detail || ''));
+            if (badModel && !modelRecovered) {
+                modelRecovered = true;
+                const best = await discoverModel(cfg);
+                if (best && best !== cfg.model) {
+                    discoveredModelCache = best;
+                    logger.warn(
+                        `Gemini rejected model "${cfg.model}" (${error.statusCode}). Switching to "${best}" (discovered from the API). ` +
+                        'Set AI_MODEL in Railway → Variables to pin a model permanently.',
+                    );
+                    cfg.model = best;
+                    continue;
+                }
+                if (best) {
+                    // discovery returned the same model — cache it anyway so we
+                    // do not hammer the list endpoint, and fall through to the
+                    // friendly error below.
+                    discoveredModelCache = best;
+                }
                 const friendly = new Error(
-                    modelFellBack
-                        ? `Gemini API returned 404 even for the default model (${GEMINI_DEFAULT_MODEL}). ` +
-                          'The API endpoint may have changed — check https://ai.google.dev/gemini-api/docs/openai for the current one.'
-                        : `The Gemini API returned 404: the model "${requestCfg.model}" does not exist on the Gemini endpoint. ` +
-                          `Remove AI_MODEL from Railway → Variables (or set it to "${GEMINI_DEFAULT_MODEL}") and restart.`,
+                    best
+                        ? `The Gemini API refused model "${cfg.model}" (${error.statusCode}) and "${best}" also failed. ` +
+                          'Check https://aistudio.google.com/docs/models for the current model names and set AI_MODEL accordingly, then restart.'
+                        : `The Gemini API returned ${error.statusCode}: the model "${cfg.model}" is not available for this key. ` +
+                          'Google deprecates old Gemini models — check https://aistudio.google.com/docs/models for the current names, ' +
+                          'set AI_MODEL there in Railway → Variables, and restart.',
                 );
-                friendly.statusCode = 404;
+                friendly.statusCode = error.statusCode === 404 ? 404 : 400;
                 throw friendly;
             }
             throw error;
@@ -425,4 +543,5 @@ export default {
     buildAIAnswerPages,
     sendAIAnswer,
     aiConfig,
+    pickBestModel,
 };
