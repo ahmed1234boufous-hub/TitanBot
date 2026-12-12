@@ -1,8 +1,9 @@
 // buttons/cv2/levelingcv2.js — Leveling CV2 panel buttons
-import { ModalBuilder, TextInputBuilder, TextInputStyle, ActionRowBuilder, MessageFlags, PermissionFlagsBits } from 'discord.js';
+import { ModalBuilder, TextInputBuilder, TextInputStyle, ActionRowBuilder, MessageFlags, PermissionFlagsBits, EmbedBuilder } from 'discord.js';
 import { getLevelingConfig, saveLevelingConfig } from '../../../utils/database.js';
 import { buildLevelingPanel } from '../../../services/cv2Panels.js';
 import { embedCodeToState } from '../../../utils/embedCodeImport.js';
+import { sendRawJsonExport } from '../../../utils/embedCodeDashboard.js';
 import { logger } from '../../../utils/logger.js';
 
 function row(input) { return new ActionRowBuilder().addComponents(input); }
@@ -63,10 +64,33 @@ const handlePasteLevelUp = async (interaction, client, args) => {
             .addComponents(
                 row(new TextInputBuilder().setCustomId('code').setLabel('Paste your embed code (JSON)')
                     .setStyle(TextInputStyle.Paragraph).setRequired(true).setMaxLength(4000)
-                    .setPlaceholder('{"title": "🎉 Level Up!", "description": "GG {user}, you reached level {level}!", "color": "#FEE75C"} — Components V2 code works too')),
+                    .setPlaceholder('{"title": "🎉 Level Up!", "description": "GG {user}, level {level}!", "color": "#FEE75C"}')),
             ));
     } catch (error) {
         logger.error('[lcv2 paste levelup] failed:', error);
+    }
+};
+
+// "Raw JSON" — show the current level-up embed as raw JSON code (the embed
+// builder's "JSON / Raw Data" feature, for this panel).
+const handleRawJson = async (interaction, client, args) => {
+    try {
+        if (!guard(interaction)) return await interaction.reply({ content: 'You need **Manage Server** permission.', flags: MessageFlags.Ephemeral });
+        const guildId = args[0] || interaction.guildId;
+        const cfg = await getLevelingConfig(client, guildId);
+        const e = cfg.levelUpEmbed || {};
+        const footerText = typeof e.footer === 'string' ? e.footer : (e.footer?.text || '');
+
+        const embed = new EmbedBuilder()
+            .setColor(typeof e.color === 'number' ? e.color : 0xFEE75C)
+            .setTitle(e.title || '🎉 Level Up!')
+            .setDescription(e.description || 'GG {user}, you reached level {level}!');
+        if (footerText) embed.setFooter({ text: footerText });
+        if (e.image) embed.setImage(e.image);
+
+        await sendRawJsonExport(interaction, () => embed, { fileBase: 'levelup-embed' });
+    } catch (error) {
+        logger.error('[lcv2 json levelup] failed:', error);
     }
 };
 
@@ -133,6 +157,7 @@ const handleReset = async (interaction, client, args) => {
 export default [
     { name: 'lcv2_edit_levelup', execute: handleEditLevelUp },
     { name: 'lcv2_paste_levelup', execute: handlePasteLevelUp },
+    { name: 'lcv2_json_levelup', execute: handleRawJson },
     { name: 'lcv2_xp', execute: handleXp },
     { name: 'lcv2_toggle_levelup', execute: handleToggleLevelUp },
     { name: 'lcv2_toggle', execute: handleToggle },
