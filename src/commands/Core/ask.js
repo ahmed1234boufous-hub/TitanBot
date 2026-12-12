@@ -1,6 +1,5 @@
-// ask.js — /ask <question>: AI answers powered by the GLM (Z.ai) API key
-// set in Railway Variables (GLM_API_KEY) or any OpenAI-compatible provider
-// (AI_API_KEY + AI_BASE_URL). Gold paginated embeds with citations.
+// ask.js — /ask <question>: AI answers powered by your Gemini API key
+// (GEMINI_API_KEY) set in Railway Variables. Gold paginated embeds with citations.
 import { SlashCommandBuilder } from 'discord.js';
 import { InteractionHelper } from '../../utils/interactionHelper.js';
 import { isAIEnabled, aiSetupLines, sendAIAnswer } from '../../services/aiService.js';
@@ -15,7 +14,7 @@ export default {
 
     data: new SlashCommandBuilder()
         .setName('ask')
-        .setDescription('Ask the AI a question (GLM-powered)')
+        .setDescription('Ask the AI a question (Gemini-powered)')
         .setDMPermission(false)
         .addStringOption((option) =>
             option
