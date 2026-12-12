@@ -1,6 +1,20 @@
-const { Client, GatewayIntentBits, Partials, Collection, ActionRowBuilder, ButtonBuilder, ButtonStyle, ModalBuilder, TextInputBuilder, TextInputStyle, PermissionsBitField, EmbedBuilder } = require('discord.js');
+const { 
+  Client, 
+  GatewayIntentBits, 
+  Partials, 
+  Collection, 
+  ActionRowBuilder, 
+  ButtonBuilder, 
+  ButtonStyle, 
+  ModalBuilder, 
+  TextInputBuilder, 
+  TextInputStyle, 
+  PermissionsBitField, 
+  EmbedBuilder 
+} = require('discord.js');
+
 const commands = require('./modules');
-const { sendAIAnswer, isAIEnabled, askCommand, glmCommand } = require('./ai');
+const { sendAIAnswer, isAIEnabled, askCommand, glmCommand, onMessageCreate } = require('./ai');
 
 // Register the AI commands alongside the module commands (also shows up in !help).
 commands.push(askCommand, glmCommand);
@@ -20,9 +34,13 @@ const client = new Client({
     GatewayIntentBits.GuildMembers,
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.MessageContent,
-    GatewayIntentBits.GuildMessageReactions
+    GatewayIntentBits.GuildMessageReactions,
+    GatewayIntentBits.DirectMessages // Added to allow AI to work in Direct Messages
   ],
-  partials: [Partials.Channel]
+  partials: [
+    Partials.Channel,
+    Partials.Message // Added to reliably fetch replied messages for AI context
+  ]
 });
 
 client.commands = new Collection();
@@ -95,23 +113,28 @@ client.on('guildMemberAdd', async (member) => {
 });
 
 client.on('messageCreate', async (message) => {
-  if (message.author.bot || !message.guild) return;
+  // Ignore all bot messages immediately
+  if (message.author.bot) return;
 
-  // AI answers when the bot is mentioned directly: "@TitanBot how does X work?"
-  const mentionMatch = message.content.match(new RegExp(`^<@!?${client.user.id}>\\s*`));
-  if (process.env.AI_ON_MENTION !== 'true' && mentionMatch) {
-    const question = message.content.slice(mentionMatch[0].length).trim();
-    if (question) {
-      try {
-        await sendAIAnswer({ message, question });
-      } catch (error) {
-        console.error('AI mention error:', error);
-      }
-      return;
-    }
+  // ==========================================
+  // 1. AI DETECTION (Mentions, Replies, DMs)
+  // ==========================================
+  // The onMessageCreate function handles all AI logic, context history, 
+  // mentions, replies, and DMs internally.
+  try {
+    await onMessageCreate(message, client);
+  } catch (error) {
+    console.error('AI onMessageCreate error:', error);
   }
 
+  // ==========================================
+  // 2. STANDARD PREFIX COMMANDS
+  // ==========================================
+  // Ignore messages without the prefix
   if (!message.content.startsWith(PREFIX)) return;
+  
+  // Prefix commands (like !ban, !warn) usually require a guild context
+  if (!message.guild) return; 
 
   const args = message.content.slice(PREFIX.length).trim().split(/\s+/);
   const commandName = args.shift()?.toLowerCase();
