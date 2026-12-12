@@ -12,7 +12,7 @@
 // full message payloads, ```json fences, trailing commas and Components V2
 // payloads (which are flattened into embed state).
 
-import { ModalBuilder, TextInputBuilder, TextInputStyle, ActionRowBuilder, EmbedBuilder } from 'discord.js';
+import { ModalBuilder, TextInputBuilder, TextInputStyle, ActionRowBuilder, EmbedBuilder, MessageFlags } from 'discord.js';
 import { embedCodeToState } from './embedCodeImport.js';
 
 /** Build a discord.js EmbedBuilder from an embed state object. */
@@ -90,7 +90,7 @@ export function embedCodeModal({ customId, title, currentJson = null }) {
         .setStyle(TextInputStyle.Paragraph)
         .setRequired(true)
         .setMaxLength(4000)
-        .setPlaceholder('{"title": "Support Tickets", "description": "Click below!", "color": "#5865F2", "footer": {"text": "Staff will help you"}}');
+        .setPlaceholder('{"title": "...", "description": "...", "color": "#5865F2"}');
     if (currentJson) {
         try {
             const compact = JSON.stringify(currentJson);
@@ -105,9 +105,56 @@ export function embedCodeModal({ customId, title, currentJson = null }) {
         .addComponents(new ActionRowBuilder().addComponents(input));
 }
 
+/**
+ * "Raw JSON" export — the embed builder's "JSON / Raw Data" feature for
+ * every dashboard. Shows the current embed as pretty JSON in a code block
+ * (ephemeral), or as a .json file attachment when it is too long to show.
+ * `buildEmbed` is any function returning an EmbedBuilder for the current
+ * state (e.g. the dashboard's buildPanelEmbed). Never throws.
+ */
+export async function sendRawJsonExport(interaction, buildEmbed, { fileBase = 'embed' } = {}) {
+    try {
+        const embed = typeof buildEmbed === 'function' ? buildEmbed() : buildEmbed;
+        if (!embed || typeof embed.toJSON !== 'function') throw new Error('No embed to export.');
+        const json = JSON.stringify(embed.toJSON() ?? {}, null, 2);
+
+        const reply = (payload) =>
+            (interaction.deferred || interaction.replied
+                ? interaction.followUp({ ...payload, flags: MessageFlags.Ephemeral })
+                : interaction.reply({ ...payload, flags: MessageFlags.Ephemeral }));
+
+        if (json.length <= 3980) {
+            await reply({
+                embeds: [
+                    new EmbedBuilder()
+                        .setTitle('Embed JSON')
+                        .setDescription(`\`\`\`json\n${json}\n\`\`\``)
+                        .setColor(0x3498DB),
+                ],
+            });
+        } else {
+            await reply({
+                embeds: [
+                    new EmbedBuilder()
+                        .setTitle('Embed JSON')
+                        .setDescription('The JSON is too long to display inline — see the attached file.')
+                        .setColor(0x3498DB),
+                ],
+                files: [{ name: `${fileBase}.json`, content: json }],
+            });
+        }
+    } catch (error) {
+        await (interaction.deferred || interaction.replied
+            ? interaction.followUp({ content: 'Could not export the embed JSON.', flags: MessageFlags.Ephemeral })
+            : interaction.reply({ content: 'Could not export the embed JSON.', flags: MessageFlags.Ephemeral })
+        ).catch(() => {});
+    }
+}
+
 export default {
     buildEmbedFromState,
     embedCodeToEmbed,
     embedFromStoredState,
     embedCodeModal,
+    sendRawJsonExport,
 };
