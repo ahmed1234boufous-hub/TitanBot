@@ -99,7 +99,7 @@ client.on('messageCreate', async (message) => {
 
   // AI answers when the bot is mentioned directly: "@TitanBot how does X work?"
   const mentionMatch = message.content.match(new RegExp(`^<@!?${client.user.id}>\\s*`));
-  if (process.env.AI_ON_MENTION !== 'false' && mentionMatch) {
+  if (process.env.AI_ON_MENTION !== 'true' && mentionMatch) {
     const question = message.content.slice(mentionMatch[0].length).trim();
     if (question) {
       try {
