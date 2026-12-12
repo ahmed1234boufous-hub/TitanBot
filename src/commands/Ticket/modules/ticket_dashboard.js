@@ -29,7 +29,7 @@ import {
     formatPanelStatusField,
 } from '../../../utils/panelStatus.js';
 import { startDashboardSession } from '../../../utils/dashboardSession.js';
-import { embedCodeToEmbed, embedFromStoredState, embedCodeModal } from '../../../utils/embedCodeDashboard.js';
+import { embedCodeToEmbed, embedFromStoredState, embedCodeModal, sendRawJsonExport } from '../../../utils/embedCodeDashboard.js';
 
 function buildButtonRow(guildConfig, guildId, disabled = false, panelStatus = null) {
     const dmEnabled = guildConfig.dmOnClose !== false;
@@ -198,6 +198,11 @@ function buildSelectMenu(guildId) {
                 .setValue('panel_embed_code')
                 .setEmoji('🧩'),
             new StringSelectMenuOptionBuilder()
+                .setLabel('Export Panel Embed JSON')
+                .setDescription('Show the current panel embed as raw JSON code you can copy or reuse')
+                .setValue('panel_embed_json')
+                .setEmoji('📤'),
+            new StringSelectMenuOptionBuilder()
                 .setLabel('Edit Button Label')
                 .setDescription('Change the label on the Create Ticket button')
                 .setValue('button_label')
@@ -311,6 +316,13 @@ export default {
                             break;
                         case 'panel_embed_code':
                             await handlePanelEmbedCode(selectInteraction, interaction, guildConfig, guildId, client);
+                            break;
+                        case 'panel_embed_json':
+                            await sendRawJsonExport(
+                                selectInteraction,
+                                () => buildPanelEmbed(guildConfig),
+                                { fileBase: 'ticket-panel-embed' },
+                            );
                             break;
                         case 'button_label':
                             await handleButtonLabel(selectInteraction, interaction, guildConfig, guildId, client);
