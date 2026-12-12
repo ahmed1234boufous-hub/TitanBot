@@ -1,7 +1,8 @@
 // buttons/cv2/modcv2.js — Moderation CV2 panel buttons
-import { ModalBuilder, TextInputBuilder, TextInputStyle, ActionRowBuilder, MessageFlags, PermissionFlagsBits } from 'discord.js';
+import { ModalBuilder, TextInputBuilder, TextInputStyle, ActionRowBuilder, MessageFlags, PermissionFlagsBits, EmbedBuilder } from 'discord.js';
 import { buildModerationPanel, getModEmbeds, saveModEmbeds, MOD_ACTIONS } from '../../../services/cv2Panels.js';
 import { embedCodeToState } from '../../../utils/embedCodeImport.js';
+import { sendRawJsonExport } from '../../../utils/embedCodeDashboard.js';
 import { logger } from '../../../utils/logger.js';
 
 function row(input) { return new ActionRowBuilder().addComponents(input); }
@@ -62,15 +63,63 @@ const handlePaste = async (interaction, client, args) => {
             .setCustomId('mcv2_modal_paste')
             .setTitle('Paste Embed Code')
             .addComponents(
-                row(new TextInputBuilder().setCustomId('action').setLabel(`Action (${MOD_ACTIONS.join(', ')})`)
+                row(new TextInputBuilder().setCustomId('action').setLabel('Action (e.g. ban)')
                     .setStyle(TextInputStyle.Short).setRequired(true).setMaxLength(10)
-                    .setPlaceholder('ban')),
+                    .setPlaceholder(MOD_ACTIONS.join(', '))),
                 row(new TextInputBuilder().setCustomId('code').setLabel('Paste your embed code (JSON)')
                     .setStyle(TextInputStyle.Paragraph).setRequired(true).setMaxLength(4000)
-                    .setPlaceholder('{"title": "🔨 Member banned", "description": "**{user}** was banned by **{moderator}**.\n**Reason:** {reason}", "color": "#ED4245"}')),
+                    .setPlaceholder('{"title": "🔨 Banned", "description": "{user} banned by {moderator}", "color": "#ED4245"}')),
             ));
     } catch (error) {
         logger.error('[mcv2 paste] failed:', error);
+    }
+};
+
+// "Raw JSON" — one modal for the action: shows that action's embed as raw
+// JSON code (the embed builder's "JSON / Raw Data" feature, for this panel).
+const handleRawJson = async (interaction, client, args) => {
+    try {
+        if (!guard(interaction)) return await interaction.reply({ content: 'You need **Moderate Members** permission.', flags: MessageFlags.Ephemeral });
+        const modal = new ModalBuilder()
+            .setCustomId('mcv2_modal_json')
+            .setTitle('Export Embed JSON')
+            .addComponents(
+                row(new TextInputBuilder().setCustomId('action').setLabel('Action (e.g. ban)')
+                    .setStyle(TextInputStyle.Short).setRequired(true).setMaxLength(10)
+                    .setPlaceholder(MOD_ACTIONS.join(', '))),
+            );
+
+        await interaction.showModal(modal);
+
+        const submitted = await interaction
+            .awaitModalSubmit({
+                filter: (i) => i.customId === 'mcv2_modal_json' && i.user.id === interaction.user.id,
+                time: 120_000,
+            })
+            .catch(() => null);
+        if (!submitted) return;
+
+        await submitted.deferReply({ flags: MessageFlags.Ephemeral });
+
+        const action = submitted.fields.getTextInputValue('action').trim().toLowerCase();
+        if (!MOD_ACTIONS.includes(action)) {
+            return await submitted.editReply(`❌ Unknown action \`${action}\`. Valid actions: ${MOD_ACTIONS.map((a) => `\`${a}\``).join(', ')}.`);
+        }
+
+        const guildId = args[0] || interaction.guildId;
+        const embeds = await getModEmbeds(client, guildId);
+        const e = embeds[action] || {};
+
+        const embed = new EmbedBuilder()
+            .setColor(typeof e.color === 'number' ? e.color : 0xED4245)
+            .setTitle(e.title || `🛡️ ${action} — action taken`)
+            .setDescription(e.description || '**{user}** was moderated by **{moderator}**.\n**Reason:** {reason}');
+        if (e.footer) embed.setFooter({ text: e.footer });
+        if (e.image) embed.setImage(e.image);
+
+        await sendRawJsonExport(submitted, () => embed, { fileBase: `mod-${action}-embed` });
+    } catch (error) {
+        logger.error('[mcv2 json] failed:', error);
     }
 };
 
@@ -104,6 +153,7 @@ const handleReset = async (interaction, client, args) => {
 export default [
     { name: 'mcv2_edit', execute: handleEdit },
     { name: 'mcv2_paste', execute: handlePaste },
+    { name: 'mcv2_json', execute: handleRawJson },
     { name: 'mcv2_toggle', execute: handleToggle },
     { name: 'mcv2_reset', execute: handleReset },
 ];
