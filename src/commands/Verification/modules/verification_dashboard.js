@@ -27,7 +27,7 @@ import {
     formatPanelStatusField,
 } from '../../../utils/panelStatus.js';
 import { startDashboardSession } from '../../../utils/dashboardSession.js';
-import { embedCodeToEmbed, embedFromStoredState, embedCodeModal } from '../../../utils/embedCodeDashboard.js';
+import { embedCodeToEmbed, embedFromStoredState, embedCodeModal, sendRawJsonExport } from '../../../utils/embedCodeDashboard.js';
 
 // The verification panel embed. A full custom embed pasted as JSON code
 // takes priority over the simple message field.
@@ -124,6 +124,11 @@ function buildSelectMenu(guildId) {
                 .setDescription('Paste embed JSON to fully customise the panel embed (any generator works)')
                 .setValue('embed_code')
                 .setEmoji('🧩'),
+            new StringSelectMenuOptionBuilder()
+                .setLabel('Export Panel Embed JSON')
+                .setDescription('Show the current panel embed as raw JSON code you can copy or reuse')
+                .setValue('embed_json')
+                .setEmoji('📤'),
             new StringSelectMenuOptionBuilder()
                 .setLabel('Edit Button Text')
                 .setDescription('Change the label on the verify button')
@@ -317,6 +322,13 @@ export default {
                             break;
                         case 'embed_code':
                             await handleEmbedCode(selectInteraction, interaction, cfg, guildId, client);
+                            break;
+                        case 'embed_json':
+                            await sendRawJsonExport(
+                                selectInteraction,
+                                () => buildVerifyEmbed(cfg),
+                                { fileBase: 'verification-panel-embed' },
+                            );
                             break;
                         case 'button_text':
                             await handleButtonText(selectInteraction, interaction, cfg, guildId, client);
