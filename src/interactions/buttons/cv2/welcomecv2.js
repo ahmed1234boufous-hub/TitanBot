@@ -6,6 +6,7 @@ import {
 import { getWelcomeConfig, updateWelcomeConfig } from '../../../utils/database.js';
 import { buildWelcomePanel, CV2_FLAGS, intToHex, safeText } from '../../../services/cv2Panels.js';
 import { embedCodeToState } from '../../../utils/embedCodeImport.js';
+import { sendRawJsonExport } from '../../../utils/embedCodeDashboard.js';
 import {
     getWelcomeTemplate, getGoodbyeTemplate, buildGreetCardV2, applyTokens,
     WELCOME_EMBED_DEFAULTS, GOODBYE_EMBED_DEFAULTS,
@@ -96,10 +97,34 @@ const openPasteCode = (kind) => async (interaction, client, args) => {
             .addComponents(
                 row(new TextInputBuilder().setCustomId('code').setLabel('Paste your embed code (JSON)')
                     .setStyle(TextInputStyle.Paragraph).setRequired(true).setMaxLength(4000)
-                    .setPlaceholder('{"title": "👋 Welcome!", "description": "Hello {user}!", "color": "#57F287", "footer": "{server}"} — Components V2 code works too')),
+                    .setPlaceholder('{"title": "👋 Welcome!", "description": "Hello {user}!", "color": "#57F287"}')),
             ));
     } catch (error) {
         logger.error(`[wcv2 paste ${kind}] failed:`, error);
+    }
+};
+
+// "Raw JSON" — show the current welcome/goodbye embed as raw JSON code
+// (the embed builder's "JSON / Raw Data" feature, for this panel).
+const handleRawJson = (kind) => async (interaction, client, args) => {
+    try {
+        if (!guard(interaction)) return await interaction.reply({ content: 'You need **Manage Server** permission.', flags: MessageFlags.Ephemeral });
+        const guildId = args[0] || interaction.guildId;
+        const cfg = await getWelcomeConfig(client, guildId);
+        const template = kind === 'goodbye' ? getGoodbyeTemplate(cfg) : getWelcomeTemplate(cfg);
+
+        const embed = new EmbedBuilder()
+            .setColor(typeof template.color === 'number' ? template.color : (kind === 'goodbye' ? 0xED4245 : 0x57F287))
+            .setTitle(template.title || (kind === 'goodbye' ? '👋 Goodbye' : '👋 Welcome'))
+            .setDescription(template.description || '')
+            .setFooter({ text: template.footer || '' });
+        if (template.showTimestamp) embed.setTimestamp();
+        // The thumbnail is the member's avatar at send time, so it is not
+        // part of the exportable template.
+
+        await sendRawJsonExport(interaction, () => embed, { fileBase: `${kind}-embed` });
+    } catch (error) {
+        logger.error(`[wcv2 json ${kind}] failed:`, error);
     }
 };
 
@@ -289,6 +314,8 @@ export default [
     { name: 'wcv2_edit_goodbye', execute: openEmbedEditor('goodbye') },
     { name: 'wcv2_paste_welcome', execute: openPasteCode('welcome') },
     { name: 'wcv2_paste_goodbye', execute: openPasteCode('goodbye') },
+    { name: 'wcv2_json_welcome', execute: handleRawJson('welcome') },
+    { name: 'wcv2_json_goodbye', execute: handleRawJson('goodbye') },
     { name: 'wcv2_preview_welcome', execute: handlePreview('welcome') },
     { name: 'wcv2_preview_goodbye', execute: handlePreview('goodbye') },
     { name: 'wcv2_channel', execute: handleChannel },
