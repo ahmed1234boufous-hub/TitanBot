@@ -27,6 +27,19 @@ import {
     formatPanelStatusField,
 } from '../../../utils/panelStatus.js';
 import { startDashboardSession } from '../../../utils/dashboardSession.js';
+import { embedCodeToEmbed, embedFromStoredState, embedCodeModal } from '../../../utils/embedCodeDashboard.js';
+
+// The verification panel embed. A full custom embed pasted as JSON code
+// takes priority over the simple message field.
+function buildVerifyEmbed(cfg) {
+    const custom = embedFromStoredState(cfg.panelEmbedJson);
+    if (custom) return custom;
+
+    return new EmbedBuilder()
+        .setTitle('Server Verification')
+        .setDescription(cfg.message || botConfig.verification.defaultMessage)
+        .setColor(getColor('success'));
+}
 
 async function updateLivePanel(guild, cfg) {
     if (!cfg.channelId || !cfg.messageId) return;
@@ -36,10 +49,7 @@ async function updateLivePanel(guild, cfg) {
         const msg = await channel.messages.fetch(cfg.messageId).catch(() => null);
         if (!msg) return;
 
-        const verifyEmbed = new EmbedBuilder()
-            .setTitle('Server Verification')
-            .setDescription(cfg.message || botConfig.verification.defaultMessage)
-            .setColor(getColor('success'));
+        const verifyEmbed = buildVerifyEmbed(cfg);
 
         const verifyButton = new ActionRowBuilder().addComponents(
             new ButtonBuilder()
@@ -59,7 +69,9 @@ function buildDashboardEmbed(cfg, guild, verifiedUserCount = 0, conflictSummary 
     const channel = cfg.channelId ? `<#${cfg.channelId}>` : '`Not set`';
     const role = cfg.roleId ? `<@&${cfg.roleId}>` : '`Not set`';
     const rawMsg = cfg.message || botConfig.verification.defaultMessage;
-    const msgPreview = `\`${rawMsg.length > 60 ? rawMsg.substring(0, 60) + '…' : rawMsg}\``;
+    const msgPreview = cfg.panelEmbedJson
+        ? '`Custom embed (pasted JSON code)`'
+        : `\`${rawMsg.length > 60 ? rawMsg.substring(0, 60) + '…' : rawMsg}\``;
     const buttonText = cfg.buttonText || botConfig.verification.defaultButtonText;
     const panelStatusValue = cfg.channelId ? formatPanelStatusField(panelStatus) : '`Not configured`';
 
@@ -108,6 +120,11 @@ function buildSelectMenu(guildId) {
                 .setValue('message')
                 .setEmoji('💬'),
             new StringSelectMenuOptionBuilder()
+                .setLabel('Paste Panel Embed Code')
+                .setDescription('Paste embed JSON to fully customise the panel embed (any generator works)')
+                .setValue('embed_code')
+                .setEmoji('🧩'),
+            new StringSelectMenuOptionBuilder()
                 .setLabel('Edit Button Text')
                 .setDescription('Change the label on the verify button')
                 .setValue('button_text')
@@ -155,10 +172,7 @@ async function repostVerificationPanel(guild, cfg) {
         );
     }
 
-    const verifyEmbed = new EmbedBuilder()
-        .setTitle('Server Verification')
-        .setDescription(cfg.message || botConfig.verification.defaultMessage)
-        .setColor(getColor('success'));
+    const verifyEmbed = buildVerifyEmbed(cfg);
 
     const verifyButton = new ActionRowBuilder().addComponents(
         new ButtonBuilder()
@@ -300,6 +314,9 @@ export default {
                             break;
                         case 'message':
                             await handleMessage(selectInteraction, interaction, cfg, guildId, client);
+                            break;
+                        case 'embed_code':
+                            await handleEmbedCode(selectInteraction, interaction, cfg, guildId, client);
                             break;
                         case 'button_text':
                             await handleButtonText(selectInteraction, interaction, cfg, guildId, client);
@@ -451,10 +468,7 @@ async function handleChannel(selectInteraction, rootInteraction, cfg, guildId, c
 
         if (cfg.enabled !== false) {
             try {
-                const verifyEmbed = new EmbedBuilder()
-                    .setTitle('Server Verification')
-                    .setDescription(cfg.message || botConfig.verification.defaultMessage)
-                    .setColor(getColor('success'));
+                const verifyEmbed = buildVerifyEmbed(cfg);
 
                 const verifyButton = new ActionRowBuilder().addComponents(
                     new ButtonBuilder()
@@ -615,6 +629,61 @@ async function handleMessage(selectInteraction, rootInteraction, cfg, guildId, c
     } catch (error) {
         logger.error('Error in handleMessage:', error);
         
+    }
+}
+
+// "Paste Panel Embed Code" — paste raw embed JSON (or Components V2 code)
+// from any generator and it becomes the verification panel embed, with a
+// live preview of the result.
+async function handleEmbedCode(selectInteraction, rootInteraction, cfg, guildId, client) {
+    try {
+        await selectInteraction.showModal(
+            embedCodeModal({
+                customId: 'verif_cfg_embed_code',
+                title: '🧩 Paste Panel Embed Code',
+                currentJson: cfg.panelEmbedJson || null,
+            }),
+        );
+
+        const submitted = await selectInteraction
+            .awaitModalSubmit({
+                filter: i =>
+                    i.customId === 'verif_cfg_embed_code' && i.user.id === selectInteraction.user.id,
+                time: 120_000,
+            })
+            .catch(() => null);
+
+        if (!submitted) return;
+
+        const raw = submitted.fields.getTextInputValue('embed_code_input');
+
+        let result;
+        try {
+            result = embedCodeToEmbed(raw);
+        } catch (error) {
+            return await replyUserError(submitted, {
+                type: ErrorTypes.VALIDATION,
+                message: `**The embed code could not be used:**\n> ${error.message}`,
+            }).catch(() => {});
+        }
+
+        cfg.panelEmbedJson = result.state;
+        const latestConfig = await getGuildConfig(client, guildId);
+        latestConfig.verification = cfg;
+        await setGuildConfig(client, guildId, latestConfig);
+
+        await updateLivePanel(rootInteraction.guild, cfg);
+
+        // Show the resulting embed right away so the user sees what it looks like.
+        await submitted.reply({
+            content: '✅ **Custom verification panel embed applied.** Here is how it looks:',
+            embeds: [result.embed],
+            flags: MessageFlags.Ephemeral,
+        });
+
+        await refreshDashboard(rootInteraction, cfg, guildId, client);
+    } catch (error) {
+        logger.error('Error in handleEmbedCode:', error);
     }
 }
 

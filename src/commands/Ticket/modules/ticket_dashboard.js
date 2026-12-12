@@ -29,6 +29,7 @@ import {
     formatPanelStatusField,
 } from '../../../utils/panelStatus.js';
 import { startDashboardSession } from '../../../utils/dashboardSession.js';
+import { embedCodeToEmbed, embedFromStoredState, embedCodeModal } from '../../../utils/embedCodeDashboard.js';
 
 function buildButtonRow(guildConfig, guildId, disabled = false, panelStatus = null) {
     const dmEnabled = guildConfig.dmOnClose !== false;
@@ -80,6 +81,11 @@ async function persistPanelMessageId(client, guildId, guildConfig, messageId) {
 }
 
 function buildPanelEmbed(config) {
+    // A full custom embed pasted as JSON code takes priority over the
+    // simple message field.
+    const custom = embedFromStoredState(config.ticketPanelEmbedJson);
+    if (custom) return custom;
+
     return new EmbedBuilder()
         .setTitle('Support Tickets')
         .setDescription(config.ticketPanelMessage || 'Click the button below to create a support ticket.')
@@ -136,7 +142,9 @@ function buildDashboardEmbed(config, guild, panelStatus = null, ticketStats = nu
     const closedCategory = closedCategoryChannel ? closedCategoryChannel.toString() : '`Not set`';
 
     const rawMsg = config.ticketPanelMessage || 'Click the button below to create a support ticket.';
-    const panelMsg = `\`${rawMsg.length > 60 ? rawMsg.substring(0, 60) + '…' : rawMsg}\``;
+    const panelMsg = config.ticketPanelEmbedJson
+        ? '`Custom embed (pasted JSON code)`'
+        : `\`${rawMsg.length > 60 ? rawMsg.substring(0, 60) + '…' : rawMsg}\``;
     const btnLabel = `\`${config.ticketButtonLabel || 'Create Ticket'}\``;
 
     let panelStatusValue = formatPanelStatusField(panelStatus);
@@ -184,6 +192,11 @@ function buildSelectMenu(guildId) {
                 .setDescription('Change the message displayed on the ticket creation panel')
                 .setValue('panel_message')
                 .setEmoji('📝'),
+            new StringSelectMenuOptionBuilder()
+                .setLabel('Paste Panel Embed Code')
+                .setDescription('Paste embed JSON to fully customise the panel embed (any generator works)')
+                .setValue('panel_embed_code')
+                .setEmoji('🧩'),
             new StringSelectMenuOptionBuilder()
                 .setLabel('Edit Button Label')
                 .setDescription('Change the label on the Create Ticket button')
@@ -296,6 +309,9 @@ export default {
                         case 'panel_message':
                             await handlePanelMessage(selectInteraction, interaction, guildConfig, guildId, client);
                             break;
+                        case 'panel_embed_code':
+                            await handlePanelEmbedCode(selectInteraction, interaction, guildConfig, guildId, client);
+                            break;
                         case 'button_label':
                             await handleButtonLabel(selectInteraction, interaction, guildConfig, guildId, client);
                             break;
@@ -393,6 +409,57 @@ async function handlePanelMessage(selectInteraction, rootInteraction, guildConfi
                 }`,
             ),
         ],
+        flags: MessageFlags.Ephemeral,
+    });
+
+    await refreshDashboard(rootInteraction, guildConfig, guildId, client);
+}
+
+// "Paste Panel Embed Code" — paste raw embed JSON (or Components V2 code)
+// from any generator and it becomes the ticket panel embed, with a live
+// preview of the result.
+async function handlePanelEmbedCode(selectInteraction, rootInteraction, guildConfig, guildId, client) {
+    await selectInteraction.showModal(
+        embedCodeModal({
+            customId: 'ticket_cfg_panel_embed',
+            title: '🧩 Paste Panel Embed Code',
+            currentJson: guildConfig.ticketPanelEmbedJson || null,
+        }),
+    );
+
+    const submitted = await selectInteraction
+        .awaitModalSubmit({
+            filter: i =>
+                i.customId === 'ticket_cfg_panel_embed' && i.user.id === selectInteraction.user.id,
+            time: 120_000,
+        })
+        .catch(() => null);
+
+    if (!submitted) return;
+
+    const raw = submitted.fields.getTextInputValue('embed_code_input');
+
+    let result;
+    try {
+        result = embedCodeToEmbed(raw);
+    } catch (error) {
+        return replyUserError(submitted, {
+            type: ErrorTypes.VALIDATION,
+            message: `**The embed code could not be used:**\n> ${error.message}`,
+        }).catch(() => {});
+    }
+
+    guildConfig.ticketPanelEmbedJson = result.state;
+    await setGuildConfig(client, guildId, guildConfig);
+
+    const panelUpdated = await updateLivePanel(client, rootInteraction.guild, guildConfig, guildId);
+
+    // Show the resulting embed right away so the user sees what it looks like.
+    await submitted.reply({
+        content: panelUpdated
+            ? '✅ **Custom panel embed applied** — the live panel was updated. Here is how it looks:'
+            : '✅ **Custom panel embed applied.** (The live panel could not be located — use **Repost Panel** to show it.) Here is how it looks:',
+        embeds: [result.embed],
         flags: MessageFlags.Ephemeral,
     });
 
@@ -952,6 +1019,7 @@ async function handleDeleteSystem(btnInteraction, rootInteraction, guildConfig, 
         'ticketCategoryId',
         'ticketClosedCategoryId',
         'ticketPanelMessage',
+        'ticketPanelEmbedJson',
         'ticketButtonLabel',
         'maxTicketsPerUser',
         'dmOnClose',
