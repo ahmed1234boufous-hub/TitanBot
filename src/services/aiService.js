@@ -131,6 +131,7 @@ async function requestChat(cfg, question) {
 /** Ask Gemini for an answer. Throws on failure. */
 export async function askAI(question) {
     const cfg = aiConfig();
+    let requestCfg = cfg;
     if (!cfg.apiKey) {
         throw new Error('Missing GEMINI_API_KEY. Get a free key at https://aistudio.google.com/apikey, add it in Railway → Variables, then restart.');
     }
@@ -142,9 +143,15 @@ export async function askAI(question) {
     // retry a few times instead of failing the user's question outright.
     const MAX_429_RETRIES = Number(process.env.AI_429_RETRIES || 3);
     let fourTwoNines = 0;
+
+    // 404 = the model name does not exist on the Gemini endpoint — almost
+    // always an AI_MODEL variable left over from the GLM era (e.g.
+    // "glm-5.3-flash"). Retry once with the known-good default model.
+    let modelFellBack = false;
+
     for (;;) {
         try {
-            const answer = await requestChat(cfg, question);
+            const answer = await requestChat(requestCfg, question);
             if (!answer) throw new Error('Gemini returned an empty answer.');
             return answer;
         } catch (error) {
@@ -163,6 +170,26 @@ export async function askAI(question) {
                     'Check GEMINI_API_KEY in Railway → Variables for extra quotes, spaces, or a half-pasted key, then restart.',
                 );
                 friendly.statusCode = error.statusCode;
+                throw friendly;
+            }
+            if (error.statusCode === 404 && !modelFellBack && cfg.model !== GEMINI_DEFAULT_MODEL) {
+                modelFellBack = true;
+                logger.warn(
+                    `Gemini API returned 404 for model "${cfg.model}" (likely a leftover AI_MODEL value). ` +
+                    `Retrying once with ${GEMINI_DEFAULT_MODEL}. Remove AI_MODEL from Railway → Variables to fix this permanently.`,
+                );
+                requestCfg = { ...requestCfg, model: GEMINI_DEFAULT_MODEL };
+                continue;
+            }
+            if (error.statusCode === 404) {
+                const friendly = new Error(
+                    modelFellBack
+                        ? `Gemini API returned 404 even for the default model (${GEMINI_DEFAULT_MODEL}). ` +
+                          'The API endpoint may have changed — check https://ai.google.dev/gemini-api/docs/openai for the current one.'
+                        : `The Gemini API returned 404: the model "${requestCfg.model}" does not exist on the Gemini endpoint. ` +
+                          `Remove AI_MODEL from Railway → Variables (or set it to "${GEMINI_DEFAULT_MODEL}") and restart.`,
+                );
+                friendly.statusCode = 404;
                 throw friendly;
             }
             throw error;
