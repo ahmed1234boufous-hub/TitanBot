@@ -5,6 +5,18 @@
 // Railway → Variables (or .env locally) and the model and Google's
 // OpenAI-compatible endpoint are used automatically.
 //
+// How answers are produced:
+//   1. the question is searched in Al-Maktaba Al-Shamela (shamela.ws) —
+//      real book passages (tafsir, hadith, fiqh...) become AI sources;
+//   2. Gemini is asked for a DETAILED, structured answer grounded in those
+//      passages;
+//   3. the answer is split into embed pages with ⬅️ ➡️ buttons, and the
+//      citations (AI sources + the Shamela passages used) get their own
+//      "Sources & Citations" page.
+//
+// Answers work everywhere the bot is used: the /ask command, @mentions
+// and replies to the bot (see aiMentionService.js + messageCreate.js).
+//
 // Google regularly renames/retires Gemini models (e.g. gemini-2.5-flash was
 // deprecated in Dec 2026). Instead of hard-failing with a 404, the service:
 //   1. uses the rolling alias "gemini-flash-latest" by default;
@@ -14,31 +26,36 @@
 //      the best available model. The discovered model is cached for the
 //      process lifetime.
 // Optional tuning: AI_MODEL, AI_MAX_TOKENS, AI_TIMEOUT_MS, AI_SYSTEM_PROMPT,
-// AI_429_RETRIES.
+// AI_429_RETRIES, AI_SHAMELA, AI_SHAMELA_RESULTS, AI_SHAMELA_TIMEOUT_MS.
 
-import { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, ComponentType } from 'discord.js';
+import { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, ComponentType, MessageFlags } from 'discord.js';
 import { logger } from '../utils/logger.js';
+import { searchShamela, shamelaEnabled, shamelaSearchUrl } from './shamelaService.js';
 
 const GOLD = '#F1C40F';
+const GREEN = '#57F287';
 const RED = '#ED4245';
 const PAGE_CHAR_LIMIT = 3600;
-const COLLECTOR_MS = 5 * 60 * 1000;
+const COLLECTOR_MS = 10 * 60 * 1000;
+const QUESTION_HEADER_MAX = 180;
+const SHAMELA_RESULT_LIMIT = Number(process.env.AI_SHAMELA_RESULTS || 4);
 
 const GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/openai';
 const GEMINI_DEFAULT_MODEL = 'gemini-flash-latest';
 
 const DEFAULT_SYSTEM_PROMPT = [
-    'You are TitanBot, the server\'s AI assistant. Give accurate, well-structured answers.',
+    'You are TitanBot, the server\'s AI assistant. Give accurate, well-structured and DETAILED answers.',
     '',
-    'Formatting rules (your answer is posted inside a Discord embed):',
-    '- Open with the direct answer in one or two sentences.',
-    '- Use short paragraphs (2-4 sentences). Never use markdown headings (#, ##).',
+    'Answer style:',
+    '- Be thorough: give the direct answer up front, then develop it — background, reasoning, details, differences of opinion, and practical notes where relevant.',
+    '- Structure long answers with bold **section lead-ins**, short paragraphs (2-4 sentences), and "- " bullet lists for enumerations. Never use markdown headings (#, ##).',
     '- Bold the key phrases with **double asterisks** so the answer is easy to scan.',
     '- Put important quotes (verses, hadith, laws, documentation) in a blockquote paragraph starting with "> ".',
     '- Keep a neutral, respectful tone. Never invent quotes, names, numbers or URLs.',
     '',
     'Sources:',
     '- When you rely on a source, mention it inline like (Source: Ash-Sharh al-Mumti\', 13/182).',
+    '- When Shamela library passages are provided with the question, ground your answer in them, and cite the book + volume/page inline. Only use a passage when it truly relates to the question.',
     '- End the reply with a citations block formatted EXACTLY like this:',
     '**Citations**',
     '[1] Site or book name – https://example.com/source',
@@ -81,7 +98,8 @@ function aiConfig() {
         baseUrl: GEMINI_BASE_URL,
         model: cleanModel(process.env.AI_MODEL) || GEMINI_DEFAULT_MODEL,
         systemPrompt: process.env.AI_SYSTEM_PROMPT || DEFAULT_SYSTEM_PROMPT,
-        maxTokens: Number(process.env.AI_MAX_TOKENS || 1200),
+        // Detailed answers need more room than a one-liner.
+        maxTokens: Number(process.env.AI_MAX_TOKENS || 2000),
         timeoutMs: Number(process.env.AI_TIMEOUT_MS || 60000),
     };
 }
@@ -230,9 +248,14 @@ async function discoverModel(cfg) {
     }
 }
 
-/** Ask Gemini for an answer. Throws on failure. */
-export async function askAI(question) {
+/**
+ * Ask Gemini for an answer. Throws on failure.
+ * `opts.systemPrompt` overrides the persona (used by answerWithShamela to
+ * add source-handling instructions on top of the default prompt).
+ */
+export async function askAI(question, opts = {}) {
     const cfg = aiConfig();
+    if (opts.systemPrompt) cfg.systemPrompt = opts.systemPrompt;
     if (!cfg.apiKey) {
         throw new Error('Missing GEMINI_API_KEY. Get a free key at https://aistudio.google.com/apikey, add it in Railway → Variables, then restart.');
     }
@@ -250,8 +273,8 @@ export async function askAI(question) {
     let fourTwoNines = 0;
 
     // 404 = the model name does not exist for this key (Google deprecated
-    // gemini-2.5-flash in Dec 2026, for example); 400 "unexpected model
-    // name format" = a malformed model reached the API. Both are solved the
+    // gemini-2.5-flash in Dec 2026, for example); 400 "unexpected model name
+    // format" = a malformed model reached the API. Both are solved the
     // same way: list the models this key can use and retry once with the
     // best one.
     let modelRecovered = false;
@@ -315,6 +338,50 @@ export async function askAI(question) {
     }
 }
 
+// ── Shamela grounding ────────────────────────────────────────────────────────
+
+// Build the user-message context block fed to the AI alongside the question.
+function shamelaContextBlock(search) {
+    if (!search?.ok || !search.results?.length) return '';
+    const entries = search.results.map((r, i) => {
+        const meta = [r.author, r.ref].filter(Boolean).join(', ');
+        return [
+            `[${i + 1}] ${r.title}${meta ? ` — ${meta}` : ''}`,
+            `URL: ${r.url}`,
+            r.snippet,
+        ].filter(Boolean).join('\n');
+    });
+    return [
+        `[Al-Maktaba Al-Shamela (shamela.ws) search results for "${search.query}"]`,
+        'Use these real book passages as your primary sources when they relate to the question. Cite the book and page inline, and include the URLs in the citations block.',
+        '---',
+        entries.join('\n---\n'),
+        '---',
+    ].join('\n');
+}
+
+/**
+ * Full answering pipeline: Shamela search → detailed AI answer grounded in
+ * the passages found. Never lets a Shamela failure break the answer — the
+ * AI is simply asked without library context.
+ *
+ * @returns {Promise<{raw: string, shamela: object}>}
+ */
+export async function answerWithShamela(question) {
+    // Integration disabled: no live search, and no Shamela links either.
+    if (!shamelaEnabled()) {
+        const raw = await askAI(String(question || ''));
+        return { raw, shamela: null };
+    }
+
+    const search = await searchShamela(question, { limit: SHAMELA_RESULT_LIMIT });
+
+    const context = shamelaContextBlock(search);
+    const prompt = context ? `${question}\n\n${context}` : String(question || '');
+    const raw = await askAI(prompt);
+    return { raw, shamela: search };
+}
+
 // ---------------------------------------------------------------- formatting
 
 export function splitAnswerAndCitations(text) {
@@ -348,6 +415,16 @@ function formatCitations(citationLines) {
         }
     }
     return formatted.join('\n\n');
+}
+
+// Shamela passages formatted for the Sources & Citations page.
+function formatShamelaSources(search) {
+    if (!search?.ok || !search.results?.length) return [];
+    return search.results.map((r, i) => {
+        const meta = [r.author, r.ref].filter(Boolean).join(', ');
+        const label = meta ? `${r.title} — ${meta}` : r.title;
+        return `**[S${i + 1}]**\n[${label}](${r.url})`;
+    });
 }
 
 // Returns the index of the opening '[' if `cut` falls inside a markdown
@@ -428,39 +505,84 @@ function chunkText(text, limit = PAGE_CHAR_LIMIT) {
     return chunks;
 }
 
-/** Build the paginated gold embeds (answer + citations pages). */
-export function buildAIAnswerPages(answer, citationLines) {
-    const pages = chunkText(answer).map((description) => ({ title: null, description }));
-    const citations = citationLines.length ? formatCitations(citationLines) : '';
-    if (!citations) return pages;
+/**
+ * Build the answer pages:
+ *   - one or more gold answer pages (the question is shown on page 1);
+ *   - when there is anything to cite — AI citations and/or the Shamela
+ *     passages used — a separate green "Sources & Citations" page, so
+ *     sources are always easy to find and never crowd out the answer.
+ *
+ * `opts`: { question, shamela } (both optional; plain 2-arg calls work).
+ */
+export function buildAIAnswerPages(answer, citationLines, opts = {}) {
+    const { question = '', shamela = null } = opts;
 
-    const last = pages[pages.length - 1];
-    if (last.description.length + citations.length + 32 <= PAGE_CHAR_LIMIT) {
-        last.description = `${last.description}\n\n**Citations**\n\n${citations}`;
-    } else {
-        // Pack citations page(s) entry by entry so links never get split.
-        const entries = citations.split('\n\n');
+    const answerPages = chunkText(answer).map((description) => ({ title: null, description, kind: 'answer' }));
+    if (!answerPages.length) answerPages.push({ title: null, description: 'The AI returned an empty answer.', kind: 'answer' });
+
+    if (question) {
+        const label = String(question).length > QUESTION_HEADER_MAX
+            ? `${String(question).slice(0, QUESTION_HEADER_MAX)}…`
+            : String(question);
+        answerPages[0].description = `**❓ ${label}**\n\n${answerPages[0].description}`;
+    }
+
+    // ---- sources material ----
+    const sections = [];
+    const citations = citationLines.length ? formatCitations(citationLines) : '';
+    if (citations) sections.push(`**From the answer**\n\n${citations}`);
+
+    const shamelaLinks = formatShamelaSources(shamela);
+    if (shamelaLinks.length) sections.push(`**Shamela library passages used**\n\n${shamelaLinks.join('\n\n')}`);
+
+    // The search deep link is always offered (integration enabled): users
+    // can check the library themselves even when the live search was
+    // blocked or found nothing.
+    const exploreQuery = String(shamela?.query || question || '').slice(0, 80);
+    if (shamela?.searchUrl && exploreQuery) {
+        sections.push(`**Explore further**\n\n[Search "${exploreQuery}" in Al-Maktaba Al-Shamela](${shamela.searchUrl})`);
+    }
+
+    const pages = answerPages;
+    if (sections.length) {
+        // Pack the sections into page(s) so links never get split.
+        const blocks = sections.join('\n\n').split('\n\n');
         let pageText = '';
-        for (const entry of entries) {
-            if (pageText && pageText.length + entry.length + 2 > PAGE_CHAR_LIMIT) {
-                pages.push({ title: 'Citations', description: pageText });
-                pageText = entry;
+        for (const block of blocks) {
+            if (pageText && pageText.length + block.length + 2 > PAGE_CHAR_LIMIT) {
+                pages.push({ title: '📚 Sources & Citations', description: pageText, kind: 'sources' });
+                pageText = block;
             } else {
-                pageText = pageText ? `${pageText}\n\n${entry}` : entry;
+                pageText = pageText ? `${pageText}\n\n${block}` : block;
             }
         }
-        if (pageText) pages.push({ title: 'Citations', description: pageText });
+        if (pageText) pages.push({ title: '📚 Sources & Citations', description: pageText, kind: 'sources' });
     }
     return pages;
 }
 
-function renderPage(pages, index) {
+// ---------------------------------------------------------------- embeds
+
+function renderPage(pages, index, { botIconURL = null } = {}) {
     const page = pages[index];
+    const isSources = page.kind === 'sources';
     const embed = new EmbedBuilder()
-        .setColor(GOLD)
-        .setFooter({
-            text: `The server's AI assistant · AI is, of course, AI, and thus can make mistakes · Page ${index + 1} of ${pages.length}`,
-        });
+        .setColor(isSources ? GREEN : GOLD)
+        .setTimestamp();
+
+    if (botIconURL) {
+        embed.setAuthor({ name: 'TitanBot AI', iconURL: botIconURL });
+    } else {
+        embed.setAuthor({ name: 'TitanBot AI' });
+    }
+
+    const disclaimer = 'AI can make mistakes — verify important answers';
+    embed.setFooter({
+        text: pages.length > 1
+            ? `Page ${index + 1} of ${pages.length} · ${disclaimer}`
+            : disclaimer,
+    });
+
     if (page.title) embed.setTitle(page.title);
     return embed.setDescription(page.description);
 }
@@ -473,6 +595,11 @@ function buildNavRow(total, index) {
             .setEmoji('⬅️')
             .setDisabled(index <= 0),
         new ButtonBuilder()
+            .setCustomId('titan_ai_page')
+            .setStyle(ButtonStyle.Secondary)
+            .setLabel(`${index + 1} / ${total}`)
+            .setDisabled(true),
+        new ButtonBuilder()
             .setCustomId('titan_ai_next')
             .setStyle(ButtonStyle.Primary)
             .setEmoji('➡️')
@@ -481,8 +608,73 @@ function buildNavRow(total, index) {
 }
 
 /**
- * Full flow for a slash interaction: edit the "Thinking…" reply into the
- * gold paginated answer (with ⬅️ / ➡️ buttons for 5 minutes).
+ * Attach the ⬅️ / ➡️ pagination to a posted bot message (works for both
+ * interaction replies and channel messages — both are Messages in d.js 14).
+ * Only the person who asked can flip the pages.
+ */
+export function attachAIPagination(sentMessage, pages, { askerId = null, botIconURL = null } = {}) {
+    if (!sentMessage || pages.length <= 1) return;
+
+    const collector = sentMessage.createMessageComponentCollector({ componentType: ComponentType.Button, time: COLLECTOR_MS });
+    collector.on('collect', async (component) => {
+        if (askerId && component.user?.id && component.user.id !== askerId) {
+            return component.reply({
+                content: 'These pages belong to someone else\'s question — ask the AI yourself with **/ask** or by mentioning me!',
+                flags: MessageFlags.Ephemeral,
+            }).catch(() => {});
+        }
+        let index = Number(sentMessage.__aiPageIndex || 0);
+        if (component.customId === 'titan_ai_prev') index = Math.max(0, index - 1);
+        else if (component.customId === 'titan_ai_next') index = Math.min(pages.length - 1, index + 1);
+        else return;
+        sentMessage.__aiPageIndex = index;
+        await component.update({ embeds: [renderPage(pages, index, { botIconURL })], components: [buildNavRow(pages.length, index)] }).catch(() => {});
+    });
+    collector.on('end', () => {
+        sentMessage.edit({ components: [] }).catch(() => {});
+    });
+}
+
+function thinkingEmbed(question, botIconURL) {
+    const label = String(question || '').length > QUESTION_HEADER_MAX
+        ? `${String(question).slice(0, QUESTION_HEADER_MAX)}…`
+        : String(question || '');
+    const embed = new EmbedBuilder()
+        .setColor(GOLD)
+        .setDescription(label ? `🤔 Thinking about **${label}**…` : '🤔 Thinking…')
+        .setTimestamp();
+    if (botIconURL) embed.setAuthor({ name: 'TitanBot AI', iconURL: botIconURL });
+    return embed;
+}
+
+function errorEmbed(detail) {
+    return new EmbedBuilder()
+        .setColor(RED)
+        .setTitle('AI request failed')
+        .setDescription(`\`\`\`\n${String(detail || '').slice(0, 800)}\n\`\`\``)
+        .setTimestamp();
+}
+
+function botIconOf(source) {
+    try {
+        const client = source?.client ?? source;
+        const url = client?.user?.displayAvatarURL?.();
+        return typeof url === 'string' ? url : null;
+    } catch {
+        return null;
+    }
+}
+
+// Shared "ask → pages" step for both entry points. Throws on AI failure.
+async function composeAnswerPages(question, botIconURL) {
+    const { raw, shamela } = await answerWithShamela(question);
+    const { answer, citationLines } = splitAnswerAndCitations(raw);
+    return buildAIAnswerPages(answer, citationLines, { question, shamela });
+}
+
+/**
+ * Slash-interaction flow (/ask): edits the deferred reply from "Thinking…"
+ * into the detailed paginated answer.
  */
 export async function sendAIAnswer(interaction, question) {
     const cfg = aiConfig();
@@ -495,53 +687,79 @@ export async function sendAIAnswer(interaction, question) {
 
     const questionLabel = question.length > 150 ? `${question.slice(0, 150)}…` : question;
     await interaction.editReply({
-        embeds: [new EmbedBuilder().setColor(GOLD).setDescription(`🤔 Thinking about **${questionLabel}**…`)],
+        embeds: [thinkingEmbed(questionLabel)],
     }).catch(() => {});
 
-    let raw;
+    let pages;
     try {
-        raw = await askAI(question);
-        if (!raw) throw new Error('The AI returned an empty answer.');
+        pages = await composeAnswerPages(question, botIconOf(interaction));
     } catch (error) {
         logger.error('AI request failed:', error.message || error);
-        const detail = String(error.message || error).slice(0, 800);
-        return interaction.editReply({
-            embeds: [new EmbedBuilder().setColor(RED).setTitle('AI request failed').setDescription(`\`\`\`\n${detail}\n\`\`\``)],
-        }).catch(() => {});
+        return interaction.editReply({ embeds: [errorEmbed(error.message || error)] }).catch(() => {});
     }
 
-    const { answer, citationLines } = splitAnswerAndCitations(raw);
-    const pages = buildAIAnswerPages(answer, citationLines);
-    if (!pages.length) {
-        return interaction.editReply({ content: 'The AI returned an empty answer.' }).catch(() => {});
+    const components = pages.length > 1 ? [buildNavRow(pages.length, 0)] : [];
+    const sent = await interaction.editReply({ embeds: [renderPage(pages, 0, { botIconURL: botIconOf(interaction) })], components }).catch(() => null);
+    if (sent) {
+        sent.__aiPageIndex = 0;
+        attachAIPagination(sent, pages, { askerId: interaction.user?.id, botIconURL: botIconOf(interaction) });
     }
-
-    let index = 0;
-    const components = pages.length > 1 ? [buildNavRow(pages.length, index)] : [];
-    const sent = await interaction.editReply({ embeds: [renderPage(pages, index)], components }).catch(() => null);
-    if (!sent || pages.length === 1) return;
-
-    const collector = sent.createMessageComponentCollector({ componentType: ComponentType.Button, time: COLLECTOR_MS });
-    collector.on('collect', async (component) => {
-        if (component.customId === 'titan_ai_prev') index = Math.max(0, index - 1);
-        else if (component.customId === 'titan_ai_next') index = Math.min(pages.length - 1, index + 1);
-        await component.update({ embeds: [renderPage(pages, index)], components: [buildNavRow(pages.length, index)] }).catch(() => {});
-    });
-    collector.on('end', () => {
-        sent.edit({ components: [] }).catch(() => {});
-    });
 }
 
-export const AI_COLORS = { GOLD, RED };
+/**
+ * Message flow (@mentions / replies): posts a "Thinking…" reply, then edits
+ * it into the same detailed paginated answer. `message` is the user's
+ * message that triggered the answer.
+ */
+export async function sendAIAnswerToMessage(message, question) {
+    const cfg = aiConfig();
+    const botIconURL = botIconOf(message);
+
+    if (!cfg.apiKey) {
+        await message.reply({
+            embeds: [new EmbedBuilder().setColor(GOLD).setTitle('AI is not configured yet').setDescription(aiSetupLines())],
+            allowedMentions: { repliedUser: false },
+        }).catch(() => {});
+        return;
+    }
+
+    await message.channel?.sendTyping?.().catch(() => {});
+    const thinking = await message.reply({
+        embeds: [thinkingEmbed(question)],
+        allowedMentions: { repliedUser: false },
+    }).catch(() => null);
+    if (!thinking) return;
+
+    let pages;
+    try {
+        pages = await composeAnswerPages(question, botIconURL);
+    } catch (error) {
+        logger.error('AI request failed:', error.message || error);
+        await thinking.edit({ embeds: [errorEmbed(error.message || error)] }).catch(() => {});
+        return;
+    }
+
+    const components = pages.length > 1 ? [buildNavRow(pages.length, 0)] : [];
+    const sent = await thinking.edit({ embeds: [renderPage(pages, 0, { botIconURL })], components }).catch(() => null);
+    if (sent) {
+        sent.__aiPageIndex = 0;
+        attachAIPagination(sent, pages, { askerId: message.author?.id, botIconURL });
+    }
+}
+
+export const AI_COLORS = { GOLD, GREEN, RED };
 export const AI_PAGE_LIMIT = PAGE_CHAR_LIMIT;
 
 export default {
     isAIEnabled,
     aiSetupLines,
     askAI,
+    answerWithShamela,
     splitAnswerAndCitations,
     buildAIAnswerPages,
     sendAIAnswer,
+    sendAIAnswerToMessage,
+    attachAIPagination,
     aiConfig,
     pickBestModel,
 };
