@@ -1,4 +1,6 @@
-// aiService.js — TitanBot AI answers, powered by your Gemini API key.
+// aiService.js — TitanBot AI answers. Default provider: Gemini (free API
+// key). Optional: ChatGPT browser mode (AI_CHATGPT_BROWSER=true) is tried
+// FIRST, with Gemini kept as the automatic fallback for every failure.
 //
 // One key is all you need: GEMINI_API_KEY (free from
 // https://aistudio.google.com/apikey, starts with "AIza"). Set it in
@@ -8,8 +10,10 @@
 // How answers are produced:
 //   1. the question is searched in Al-Maktaba Al-Shamela (shamela.ws) —
 //      real book passages (tafsir, hadith, fiqh...) become AI sources;
-//   2. Gemini is asked for a DETAILED, structured answer grounded in those
-//      passages;
+//   2. an AI is asked for a DETAILED, structured answer grounded in those
+//      passages — ChatGPT first when AI_CHATGPT_BROWSER=true (typed into
+//      chatgpt.com in a headless Chromium tab, see chatgptBrowserService.js),
+//      Gemini otherwise / as the automatic fallback;
 //   3. the answer is split into embed pages with ⬅️ ➡️ buttons, and the
 //      citations (AI sources + the Shamela passages used) get their own
 //      "Sources & Citations" page.
@@ -26,11 +30,14 @@
 //      the best available model. The discovered model is cached for the
 //      process lifetime.
 // Optional tuning: AI_MODEL, AI_MAX_TOKENS, AI_TIMEOUT_MS, AI_SYSTEM_PROMPT,
-// AI_429_RETRIES, AI_SHAMELA, AI_SHAMELA_RESULTS, AI_SHAMELA_TIMEOUT_MS.
+// AI_429_RETRIES, AI_SHAMELA, AI_SHAMELA_RESULTS, AI_SHAMELA_TIMEOUT_MS,
+// plus the AI_CHATGPT_* browser-mode variables (see .env.example and
+// docs/chatgpt-browser-setup.md).
 
 import { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, ComponentType, MessageFlags } from 'discord.js';
 import { logger } from '../utils/logger.js';
 import { searchShamela, shamelaEnabled, shamelaSearchUrl } from './shamelaService.js';
+import { chatGPTBrowserEnabled, askChatGPT } from './chatgptBrowserService.js';
 
 const GOLD = '#F1C40F';
 const GREEN = '#57F287';
@@ -63,11 +70,32 @@ const DEFAULT_SYSTEM_PROMPT = [
     '- One entry per line, real URLs only. If there are no sources, omit the citations block entirely.',
 ].join('\n');
 
+// ChatGPT browser mode cannot set a system prompt (it is a plain web chat),
+// so the answer-style instructions ride along in the message. Set
+// AI_CHATGPT_SYSTEM_PROMPT to replace them entirely.
+const CHATGPT_DEFAULT_STYLE = [
+    'You are TitanBot, the server\'s AI assistant. Give accurate, well-structured and DETAILED answers.',
+    '- Be thorough: give the direct answer up front, then develop it — background, reasoning, details, and practical notes where relevant.',
+    '- Structure long answers with bold **section lead-ins**, short paragraphs (2-4 sentences), and "- " bullet lists for enumerations. Never use markdown headings (#, ##).',
+    '- Bold the key phrases with **double asterisks** so the answer is easy to scan.',
+    '- When Shamela library passages are provided with the question, ground your answer in them, and cite the book + volume/page inline like (Source: Ash-Sharh al-Mumti\', 13/182).',
+    '- End the reply with a citations block formatted EXACTLY like this:',
+    '**Citations**',
+    '[1] Site or book name – https://example.com/source',
+    '- One entry per line, real URLs only. If there are no sources, omit the citations block entirely.',
+].join('\n');
+
+function withChatGPTStyle(prompt) {
+    const style = String(process.env.AI_CHATGPT_SYSTEM_PROMPT || '').trim() || CHATGPT_DEFAULT_STYLE;
+    const prefix = String(process.env.AI_CHATGPT_PROMPT_PREFIX || '').trim();
+    return `${style}\n\n${prefix ? `${prefix}\n\n` : ''}${prompt}`;
+}
+
 // Keys are pasted by hand into Railway Variables or .env — strip the usual
 // paste accidents (quotes, spaces, newlines) before the key is ever sent.
 function cleanKey(raw) {
     let key = String(raw ?? '').replace(/\s+/g, '');
-    const quoted = key.match(/^(["'`])(.*)\1$/);
+    const quoted = key.match(/^("'`])(.*)\1$/);
     if (quoted) key = quoted[2];
     return key;
 }
@@ -83,7 +111,7 @@ function geminiKey() {
 // of the default.
 function cleanModel(raw) {
     let model = String(raw ?? '').trim().replace(/\s+/g, '');
-    const quoted = model.match(/^(["'`])(.*)\1$/);
+    const quoted = model.match(/^("'`])(.*)\1$/);
     if (quoted) model = quoted[2];
     if (model.toLowerCase().startsWith('models/')) model = model.slice(7);
     if (!/^[A-Za-z0-9._-]+$/.test(model)) return null;
@@ -104,9 +132,10 @@ function aiConfig() {
     };
 }
 
-/** True when a Gemini API key is configured. */
+/** True when AI can answer at all: a Gemini key, or ChatGPT browser mode
+ * enabled with a usable session (Gemini stays as the fallback either way). */
 export function isAIEnabled() {
-    return Boolean(geminiKey());
+    return Boolean(geminiKey() || chatGPTBrowserEnabled());
 }
 
 /** Human-readable setup help for the "AI is not configured" embed. */
@@ -363,23 +392,44 @@ function shamelaContextBlock(search) {
 /**
  * Full answering pipeline: Shamela search → detailed AI answer grounded in
  * the passages found. Never lets a Shamela failure break the answer — the
- * AI is simply asked without library context.
+ * AI is simply asked without library context. When ChatGPT browser mode is
+ * enabled it is tried first; Gemini remains the automatic fallback.
  *
- * @returns {Promise<{raw: string, shamela: object}>}
+ * @returns {Promise<{raw: string, shamela: object|null, provider: string}>}
  */
 export async function answerWithShamela(question) {
-    // Integration disabled: no live search, and no Shamela links either.
-    if (!shamelaEnabled()) {
-        const raw = await askAI(String(question || ''));
-        return { raw, shamela: null };
+    const text = String(question || '');
+
+    // Shared Shamela grounding: both providers see the same real passages,
+    // so the answer stays citation-rich whichever path wins.
+    let search = null;
+    if (shamelaEnabled()) {
+        search = await searchShamela(text, { limit: SHAMELA_RESULT_LIMIT });
+    }
+    const context = shamelaContextBlock(search);
+
+    // ChatGPT browser mode (Option B): tried FIRST when enabled. Every
+    // failure (Cloudflare, timeout, expired session, full queue) silently
+    // falls through to the Gemini pipeline below — the bot never goes
+    // silent. AI_CHATGPT_SHAMELA=false sends the raw question only.
+    if (chatGPTBrowserEnabled()) {
+        const useShamela = String(process.env.AI_CHATGPT_SHAMELA ?? 'true').toLowerCase() !== 'false';
+        const chatGPTPrompt = context && useShamela ? `${text}\n\n${context}` : text;
+        const result = await askChatGPT(withChatGPTStyle(chatGPTPrompt));
+        if (result.ok && result.answer) {
+            logger.info(`[ai] answered via ChatGPT browser in ${(result.durationMs / 1000).toFixed(1)}s`);
+            return { raw: result.answer, shamela: search, provider: 'chatgpt' };
+        }
+        logger.warn(`[ai] ChatGPT browser unavailable (${result.error}) — falling back to Gemini`);
+
+        if (String(process.env.AI_CHATGPT_FALLBACK_GEMINI ?? 'true').toLowerCase() === 'false') {
+            throw new Error(`ChatGPT browser mode failed (${result.error}) and AI_CHATGPT_FALLBACK_GEMINI=false.`);
+        }
     }
 
-    const search = await searchShamela(question, { limit: SHAMELA_RESULT_LIMIT });
-
-    const context = shamelaContextBlock(search);
-    const prompt = context ? `${question}\n\n${context}` : String(question || '');
+    const prompt = context ? `${text}\n\n${context}` : text;
     const raw = await askAI(prompt);
-    return { raw, shamela: search };
+    return { raw, shamela: search, provider: 'gemini' };
 }
 
 // ---------------------------------------------------------------- formatting
@@ -563,7 +613,7 @@ export function buildAIAnswerPages(answer, citationLines, opts = {}) {
 
 // ---------------------------------------------------------------- embeds
 
-function renderPage(pages, index, { botIconURL = null } = {}) {
+function renderPage(pages, index, { botIconURL = null, provider = 'gemini' } = {}) {
     const page = pages[index];
     const isSources = page.kind === 'sources';
     const embed = new EmbedBuilder()
@@ -577,10 +627,11 @@ function renderPage(pages, index, { botIconURL = null } = {}) {
     }
 
     const disclaimer = 'AI can make mistakes — verify important answers';
+    const poweredBy = provider === 'chatgpt' ? 'Powered by ChatGPT' : 'Powered by Gemini';
     embed.setFooter({
         text: pages.length > 1
-            ? `Page ${index + 1} of ${pages.length} · ${disclaimer}`
-            : disclaimer,
+            ? `Page ${index + 1} of ${pages.length} · ${poweredBy} · ${disclaimer}`
+            : `${poweredBy} · ${disclaimer}`,
     });
 
     if (page.title) embed.setTitle(page.title);
@@ -612,7 +663,7 @@ function buildNavRow(total, index) {
  * interaction replies and channel messages — both are Messages in d.js 14).
  * Only the person who asked can flip the pages.
  */
-export function attachAIPagination(sentMessage, pages, { askerId = null, botIconURL = null } = {}) {
+export function attachAIPagination(sentMessage, pages, { askerId = null, botIconURL = null, provider = 'gemini' } = {}) {
     if (!sentMessage || pages.length <= 1) return;
 
     const collector = sentMessage.createMessageComponentCollector({ componentType: ComponentType.Button, time: COLLECTOR_MS });
@@ -628,7 +679,7 @@ export function attachAIPagination(sentMessage, pages, { askerId = null, botIcon
         else if (component.customId === 'titan_ai_next') index = Math.min(pages.length - 1, index + 1);
         else return;
         sentMessage.__aiPageIndex = index;
-        await component.update({ embeds: [renderPage(pages, index, { botIconURL })], components: [buildNavRow(pages.length, index)] }).catch(() => {});
+        await component.update({ embeds: [renderPage(pages, index, { botIconURL, provider })], components: [buildNavRow(pages.length, index)] }).catch(() => {});
     });
     collector.on('end', () => {
         sentMessage.edit({ components: [] }).catch(() => {});
@@ -666,10 +717,12 @@ function botIconOf(source) {
 }
 
 // Shared "ask → pages" step for both entry points. Throws on AI failure.
+// Returns { pages, provider } so the embed footer can say who answered.
 async function composeAnswerPages(question, botIconURL) {
-    const { raw, shamela } = await answerWithShamela(question);
+    const { raw, shamela, provider } = await answerWithShamela(question);
     const { answer, citationLines } = splitAnswerAndCitations(raw);
-    return buildAIAnswerPages(answer, citationLines, { question, shamela });
+    const pages = buildAIAnswerPages(answer, citationLines, { question, shamela });
+    return { pages, provider: provider || 'gemini' };
 }
 
 /**
@@ -677,9 +730,7 @@ async function composeAnswerPages(question, botIconURL) {
  * into the detailed paginated answer.
  */
 export async function sendAIAnswer(interaction, question) {
-    const cfg = aiConfig();
-
-    if (!cfg.apiKey) {
+    if (!isAIEnabled()) {
         return interaction.editReply({
             embeds: [new EmbedBuilder().setColor(GOLD).setTitle('AI is not configured yet').setDescription(aiSetupLines())],
         }).catch(() => {});
@@ -691,18 +742,19 @@ export async function sendAIAnswer(interaction, question) {
     }).catch(() => {});
 
     let pages;
+    let provider;
     try {
-        pages = await composeAnswerPages(question, botIconOf(interaction));
+        ({ pages, provider } = await composeAnswerPages(question, botIconOf(interaction)));
     } catch (error) {
         logger.error('AI request failed:', error.message || error);
         return interaction.editReply({ embeds: [errorEmbed(error.message || error)] }).catch(() => {});
     }
 
     const components = pages.length > 1 ? [buildNavRow(pages.length, 0)] : [];
-    const sent = await interaction.editReply({ embeds: [renderPage(pages, 0, { botIconURL: botIconOf(interaction) })], components }).catch(() => null);
+    const sent = await interaction.editReply({ embeds: [renderPage(pages, 0, { botIconURL: botIconOf(interaction), provider })], components }).catch(() => null);
     if (sent) {
         sent.__aiPageIndex = 0;
-        attachAIPagination(sent, pages, { askerId: interaction.user?.id, botIconURL: botIconOf(interaction) });
+        attachAIPagination(sent, pages, { askerId: interaction.user?.id, botIconURL: botIconOf(interaction), provider });
     }
 }
 
@@ -712,10 +764,9 @@ export async function sendAIAnswer(interaction, question) {
  * message that triggered the answer.
  */
 export async function sendAIAnswerToMessage(message, question) {
-    const cfg = aiConfig();
     const botIconURL = botIconOf(message);
 
-    if (!cfg.apiKey) {
+    if (!isAIEnabled()) {
         await message.reply({
             embeds: [new EmbedBuilder().setColor(GOLD).setTitle('AI is not configured yet').setDescription(aiSetupLines())],
             allowedMentions: { repliedUser: false },
@@ -731,8 +782,9 @@ export async function sendAIAnswerToMessage(message, question) {
     if (!thinking) return;
 
     let pages;
+    let provider;
     try {
-        pages = await composeAnswerPages(question, botIconURL);
+        ({ pages, provider } = await composeAnswerPages(question, botIconURL));
     } catch (error) {
         logger.error('AI request failed:', error.message || error);
         await thinking.edit({ embeds: [errorEmbed(error.message || error)] }).catch(() => {});
@@ -740,10 +792,10 @@ export async function sendAIAnswerToMessage(message, question) {
     }
 
     const components = pages.length > 1 ? [buildNavRow(pages.length, 0)] : [];
-    const sent = await thinking.edit({ embeds: [renderPage(pages, 0, { botIconURL })], components }).catch(() => null);
+    const sent = await thinking.edit({ embeds: [renderPage(pages, 0, { botIconURL, provider })], components }).catch(() => null);
     if (sent) {
         sent.__aiPageIndex = 0;
-        attachAIPagination(sent, pages, { askerId: message.author?.id, botIconURL });
+        attachAIPagination(sent, pages, { askerId: message.author?.id, botIconURL, provider });
     }
 }
 
