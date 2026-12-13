@@ -12,6 +12,7 @@ import { getCommandPrefix, getBotMessage, isBotOwner, isCommandCategoryEnabled, 
 import { enforceAbuseProtection, formatCooldownDuration } from '../utils/abuseProtection.js';
 import { createEmbed } from '../utils/embeds.js';
 import { isCommandEnabled } from '../services/commandAccessService.js';
+import { handleAIMention } from '../services/aiMentionService.js';
 import {
   getCountingGameConfig,
   saveCountingGameConfig,
@@ -29,6 +30,13 @@ export default {
       if (message.author.bot || !message.guild) return;
 
       logger.debug(`Message received from ${message.author.tag}: ${message.content}`);
+
+      // AI questions via @mention / reply to the bot — before commands and
+      // XP so an AI question never awards points or runs as a command.
+      const handledAsAI = await handleAIMention(message, client);
+      if (handledAsAI) {
+        return;
+      }
 
       const countingProcessed = await handleCountingGame(message, client);
       if (countingProcessed) {
