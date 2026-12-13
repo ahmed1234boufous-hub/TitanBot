@@ -144,3 +144,7 @@ dist
 # Database backup artifacts
 backups/
 *.dump
+
+# ChatGPT browser session (Phase 0) - contains account cookies, NEVER commit
+chatgpt-session.json
+.chatgpt-profile/
