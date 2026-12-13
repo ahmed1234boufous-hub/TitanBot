@@ -1,5 +1,8 @@
-// ask.js — /ask <question>: AI answers powered by your Gemini API key
-// (GEMINI_API_KEY) set in Railway Variables. Gold paginated embeds with citations.
+// ask.js — /ask <question>: detailed AI answers powered by your Gemini API
+// key (GEMINI_API_KEY) set in Railway Variables. Answers are grounded in
+// Al-Maktaba Al-Shamela (shamela.ws) passages when available, paginated with
+// buttons, and end with a Sources & Citations page.
+// You can also just @mention the bot or reply to one of its messages.
 import { SlashCommandBuilder } from 'discord.js';
 import { InteractionHelper } from '../../utils/interactionHelper.js';
 import { isAIEnabled, aiSetupLines, sendAIAnswer } from '../../services/aiService.js';
@@ -14,12 +17,12 @@ export default {
 
     data: new SlashCommandBuilder()
         .setName('ask')
-        .setDescription('Ask the AI a question (Gemini-powered)')
+        .setDescription('Ask the AI a detailed question (Gemini + Shamela library)')
         .setDMPermission(false)
         .addStringOption((option) =>
             option
                 .setName('question')
-                .setDescription('What do you want to ask the AI?')
+                .setDescription('What do you want to ask the AI? (also works via @mention)')
                 .setRequired(true)
                 .setMaxLength(MAX_QUESTION_LENGTH),
         ),
