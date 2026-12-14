@@ -1,9 +1,7 @@
 // aiService.js — TitanBot AI answers. Default provider: Gemini (free API
-// key). Secondary provider: DeepSeek (DEEPSEEK_API_KEY) — every Gemini
-// failure (rate limit, outage, timeout, rejected key) is retried on
-// DeepSeek so the bot never goes silent. Optional: ChatGPT browser mode
-// (AI_CHATGPT_BROWSER=true) is tried FIRST, with Gemini — and then
-// DeepSeek — as the automatic fallbacks.
+// key). Optional first choice: ChatGPT browser mode (AI_CHATGPT_BROWSER=true)
+// — when enabled it answers first, and Gemini is the automatic fallback for
+// every ChatGPT failure (Cloudflare, timeout, expired session, full queue).
 //
 // One key is all you need: GEMINI_API_KEY (free from
 // https://aistudio.google.com/apikey, starts with "AIza"). Set it in
@@ -16,8 +14,7 @@
 //   2. an AI is asked for a DETAILED, structured answer grounded in those
 //      passages — ChatGPT first when AI_CHATGPT_BROWSER=true (typed into
 //      chatgpt.com in a headless Chromium tab, see chatgptBrowserService.js),
-//      Gemini otherwise / as the automatic fallback, and DeepSeek as the
-//      final fallback whenever Gemini fails or is not configured;
+//      Gemini otherwise / as the automatic fallback;
 //   3. the answer is split into embed pages with ⬅️ ➡️ buttons, and the
 //      citations (AI sources + the Shamela passages used) get their own
 //      "Sources & Citations" page.
@@ -35,8 +32,8 @@
 //      process lifetime.
 // Optional tuning: AI_MODEL, AI_MAX_TOKENS, AI_TIMEOUT_MS, AI_SYSTEM_PROMPT,
 // AI_429_RETRIES, AI_SHAMELA, AI_SHAMELA_RESULTS, AI_SHAMELA_TIMEOUT_MS,
-// the DEEPSEEK_* fallback variables, plus the AI_CHATGPT_* browser-mode
-// variables (see .env.example and docs/chatgpt-browser-setup.md).
+// plus the AI_CHATGPT_* browser-mode variables (see .env.example and
+// docs/chatgpt-browser-setup.md).
 
 import { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, ComponentType, MessageFlags } from 'discord.js';
 import { logger } from '../utils/logger.js';
@@ -53,17 +50,6 @@ const SHAMELA_RESULT_LIMIT = Number(process.env.AI_SHAMELA_RESULTS || 4);
 
 const GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/openai';
 const GEMINI_DEFAULT_MODEL = 'gemini-flash-latest';
-
-// DeepSeek — the secondary provider. Its API is OpenAI-compatible
-// (POST {baseUrl}/chat/completions with a Bearer key), exactly like the
-// Gemini endpoint used below, so the same requestChat() helper serves both.
-// Models: deepseek-chat (fast, default) and deepseek-reasoner (slower
-// thinking model). NOTE: api.deepseek.com is PAY-AS-YOU-GO — an account
-// with no credit answers 402 "Insufficient Balance". DEEPSEEK_BASE_URL can
-// point at any OpenAI-compatible provider (e.g. OpenRouter's free DeepSeek
-// endpoints) — see the DEEPSEEK_* section in .env.example.
-const DEEPSEEK_BASE_URL = 'https://api.deepseek.com/v1';
-const DEEPSEEK_DEFAULT_MODEL = 'deepseek-chat';
 
 const DEFAULT_SYSTEM_PROMPT = [
     'You are TitanBot, the server\'s AI assistant. Give accurate, well-structured and DETAILED answers.',
@@ -110,17 +96,13 @@ function withChatGPTStyle(prompt) {
 // paste accidents (quotes, spaces, newlines) before the key is ever sent.
 function cleanKey(raw) {
     let key = String(raw ?? '').replace(/\s+/g, '');
-    const quoted = key.match(/^("'`])(.*)\1$/);
+    const quoted = key.match(/^(["'`])(.*)\1$/);
     if (quoted) key = quoted[2];
     return key;
 }
 
 function geminiKey() {
     return cleanKey(process.env.GEMINI_API_KEY || '');
-}
-
-function deepseekKey() {
-    return cleanKey(process.env.DEEPSEEK_API_KEY || '');
 }
 
 // AI_MODEL suffers the same paste accidents as keys ("gemini-2.5-flash" with
@@ -130,22 +112,11 @@ function deepseekKey() {
 // of the default.
 function cleanModel(raw) {
     let model = String(raw ?? '').trim().replace(/\s+/g, '');
-    const quoted = model.match(/^("'`])(.*)\1$/);
+    const quoted = model.match(/^(["'`])(.*)\1$/);
     if (quoted) model = quoted[2];
     if (model.toLowerCase().startsWith('models/')) model = model.slice(7);
     if (!/^[A-Za-z0-9._-]+$/.test(model)) return null;
     if (!/^(gemini|gemma|learnlm)/i.test(model)) return null;
-    return model;
-}
-
-// DeepSeek/OpenRouter model names (deepseek-chat,
-// deepseek/deepseek-chat-v3-0324:free) fail cleanModel's Gemini-only guard
-// on purpose, so they get their own looser cleaner.
-function cleanDeepSeekModel(raw) {
-    let model = String(raw ?? '').trim().replace(/\s+/g, '');
-    const quoted = model.match(/^("'`])(.*)\1$/);
-    if (quoted) model = quoted[2];
-    if (!/^[A-Za-z0-9./_-]+$/.test(model)) return null;
     return model;
 }
 
@@ -162,23 +133,11 @@ function aiConfig() {
     };
 }
 
-function deepseekConfig() {
-    return {
-        apiKey: deepseekKey(),
-        provider: 'deepseek',
-        baseUrl: String(process.env.DEEPSEEK_BASE_URL || DEEPSEEK_BASE_URL).trim(),
-        model: cleanDeepSeekModel(process.env.DEEPSEEK_MODEL) || DEEPSEEK_DEFAULT_MODEL,
-        systemPrompt: process.env.AI_SYSTEM_PROMPT || DEFAULT_SYSTEM_PROMPT,
-        maxTokens: Number(process.env.AI_MAX_TOKENS || 2000),
-        timeoutMs: Number(process.env.DEEPSEEK_TIMEOUT_MS || process.env.AI_TIMEOUT_MS || 60000),
-    };
-}
-
-/** True when AI can answer at all: a Gemini key, a DeepSeek key, or ChatGPT
- * browser mode enabled with a usable session (Gemini stays the primary and
- * DeepSeek the secondary fallback either way). */
+/** True when AI can answer at all: a Gemini key, or ChatGPT browser mode
+ * enabled with a usable session (Gemini is the automatic fallback either
+ * way). */
 export function isAIEnabled() {
-    return Boolean(geminiKey() || deepseekKey() || chatGPTBrowserEnabled());
+    return Boolean(geminiKey() || chatGPTBrowserEnabled());
 }
 
 /** Human-readable setup help for the "AI is not configured" embed. */
@@ -192,13 +151,10 @@ export function aiSetupLines() {
         '→ Get one at **aistudio.google.com/apikey** (keys start with "AIza").',
         'The newest **Gemini Flash** model is picked automatically (override with AI_MODEL).',
         '',
-        'Alternative: a **DeepSeek** key also works on its own —',
-        '```env',
-        'DEEPSEEK_API_KEY=your-deepseek-key',
-        '```',
-        '→ Get one at **platform.deepseek.com** (keys start with "sk-"). With both keys set,',
-        'DeepSeek automatically takes over whenever Gemini is unavailable. NOTE: DeepSeek\'s API',
-        'is pay-as-you-go — the account needs a balance (see the DEEPSEEK_* notes in .env.example).',
+        'Alternative: **ChatGPT browser mode** — the bot types questions into',
+        'chatgpt.com with a saved session (AI_CHATGPT_BROWSER=true +',
+        'AI_CHATGPT_SESSION_JSON_B64, see docs/chatgpt-browser-setup.md);',
+        'Gemini stays the automatic fallback.',
         '',
         '**Where:** Railway → your service → **Variables** (or `.env` locally).',
     ].join('\n');
@@ -240,7 +196,7 @@ async function requestChat(cfg, question) {
             } catch {
                 // keep detail empty
             }
-            const error = new Error(`${cfg.provider === 'deepseek' ? 'DeepSeek' : 'Gemini'} API returned ${response.status}${detail ? `: ${detail}` : ''}`);
+            const error = new Error(`Gemini API returned ${response.status}${detail ? `: ${detail}` : ''}`);
             error.statusCode = response.status;
             error.detail = detail || '';
             if (response.status === 429) {
@@ -418,80 +374,6 @@ export async function askAI(question, opts = {}) {
     }
 }
 
-/**
- * Ask DeepSeek (the secondary provider) for an answer. Throws on failure.
- * The API is OpenAI-compatible, so requestChat() is reused as-is; only the
- * retry policy differs (no model discovery needed — DeepSeek keeps
- * deepseek-chat stable). Called by answerWithShamela whenever Gemini fails
- * or has no key configured.
- */
-export async function askDeepSeek(question, opts = {}) {
-    const cfg = deepseekConfig();
-    if (opts.systemPrompt) cfg.systemPrompt = opts.systemPrompt;
-    if (!cfg.apiKey) {
-        throw new Error('Missing DEEPSEEK_API_KEY. Get a key at https://platform.deepseek.com, add it in Railway → Variables, then restart.');
-    }
-
-    // DeepSeek keys always start with "sk-". Catch the classic copy/paste
-    // accident BEFORE calling the API so the error says exactly what to fix
-    // (an incomplete key reaches api.deepseek.com as 401 "rejected" —
-    // this pre-check turns that into a self-explanatory message).
-    if (cfg.baseUrl.includes('api.deepseek.com') && !cfg.apiKey.startsWith('sk-')) {
-        throw new Error(
-            `DEEPSEEK_API_KEY looks wrong: it starts with "${cfg.apiKey.slice(0, 5)}" (len ${cfg.apiKey.length}) ` +
-            'but DeepSeek keys ALWAYS start with "sk-". Re-copy the FULL key from platform.deepseek.com → API Keys ' +
-            '(press the copy button — selecting the text by hand easily misses the "sk-" beginning), ' +
-            're-paste it in Railway → Variables, then redeploy.',
-        );
-    }
-
-    // 429 = rate limited: same retry policy as Gemini (shorter default —
-    // DeepSeek is only ever the fallback, so the user is already waiting).
-    const MAX_429_RETRIES = Number(process.env.DEEPSEEK_429_RETRIES || 2);
-    let fourTwoNines = 0;
-
-    for (;;) {
-        try {
-            const answer = await requestChat(cfg, question);
-            if (!answer) throw new Error('DeepSeek returned an empty answer.');
-            return answer;
-        } catch (error) {
-            // 402 = the DeepSeek ACCOUNT is out of credit (their API is
-            // pay-as-you-go). Not a code or key problem: top up on their
-            // site, or switch DEEPSEEK_BASE_URL to a free OpenRouter
-            // endpoint (see the DEEPSEEK_* notes in .env.example).
-            if (error.statusCode === 402) {
-                throw new Error(
-                    'DeepSeek says this account has no balance (402 Insufficient Balance). ' +
-                    'Their API is pay-as-you-go: add funds at platform.deepseek.com → Top up ' +
-                    '(a few dollars last a long time as a fallback), or point DEEPSEEK_BASE_URL at a free ' +
-                    'OpenRouter endpoint — see the DEEPSEEK_* notes in .env.example.',
-                );
-            }
-            if (error.statusCode === 429 && fourTwoNines < MAX_429_RETRIES) {
-                fourTwoNines += 1;
-                const waitMs = error.retryAfterMs ?? 2000 * fourTwoNines;
-                logger.warn(`DeepSeek rate limited (429); retry ${fourTwoNines}/${MAX_429_RETRIES} in ${waitMs}ms`);
-                await new Promise((resolve) => setTimeout(resolve, waitMs));
-                continue;
-            }
-            if (error.statusCode === 401 || error.statusCode === 403) {
-                const shown = cfg.apiKey;
-                const masked = shown ? `${shown.slice(0, 5)}…${shown.slice(-4)} (len ${shown.length})` : '(empty)';
-                const friendly = new Error(
-                    `The DeepSeek API rejected the key (sent: ${masked}). ` +
-                    'Check DEEPSEEK_API_KEY in Railway → Variables: it must be the FULL key starting with "sk-" ' +
-                    '(or an OpenRouter key when DEEPSEEK_BASE_URL points at OpenRouter), ' +
-                    'with no extra quotes, spaces, or a half-pasted end — then redeploy.',
-                );
-                friendly.statusCode = error.statusCode;
-                throw friendly;
-            }
-            throw error;
-        }
-    }
-}
-
 // ── Shamela grounding ────────────────────────────────────────────────────────
 
 // Build the user-message context block fed to the AI alongside the question.
@@ -519,10 +401,9 @@ function shamelaContextBlock(search) {
  * the passages found. Never lets a Shamela failure break the answer — the
  * AI is simply asked without library context. Provider chain:
  *   1. ChatGPT browser mode, when AI_CHATGPT_BROWSER=true;
- *   2. Gemini (primary API provider);
- *   3. DeepSeek (secondary) — catches EVERY Gemini failure (rate limit,
- *      outage, timeout, rejected key) and also runs the bot alone when
- *      only a DeepSeek key is configured.
+ *   2. Gemini — the primary API provider and the automatic fallback for
+ *      every ChatGPT failure (rate limit does not apply here: ChatGPT mode
+ *      never throws, it resolves to ok:false and falls through).
  *
  * @returns {Promise<{raw: string, shamela: object|null, provider: string}>}
  */
@@ -556,24 +437,13 @@ export async function answerWithShamela(question) {
         }
     }
 
+    // Gemini API provider: the primary when ChatGPT mode is off, and the
+    // automatic fallback for every ChatGPT failure. With ChatGPT mode on
+    // but no GEMINI_API_KEY configured, askAI throws the friendly setup
+    // message so the owner knows exactly which variable is missing.
     const prompt = context ? `${text}\n\n${context}` : text;
-
-    // Gemini primary; DeepSeek is the secondary provider that catches every
-    // Gemini failure. A missing GEMINI_API_KEY with a DeepSeek key present
-    // lands here too, so DeepSeek alone can run the bot.
-    if (geminiKey()) {
-        try {
-            const raw = await askAI(prompt);
-            return { raw, shamela: search, provider: 'gemini' };
-        } catch (error) {
-            if (!deepseekKey()) throw error;
-            logger.warn(`[ai] Gemini failed (${String(error.message || error).slice(0, 120)}) — falling back to DeepSeek`);
-        }
-    }
-
-    const raw = await askDeepSeek(prompt);
-    logger.info('[ai] answered via DeepSeek (Gemini unavailable or not configured)');
-    return { raw, shamela: search, provider: 'deepseek' };
+    const raw = await askAI(prompt);
+    return { raw, shamela: search, provider: 'gemini' };
 }
 
 // ---------------------------------------------------------------- formatting
@@ -771,9 +641,7 @@ function renderPage(pages, index, { botIconURL = null, provider = 'gemini' } = {
     }
 
     const disclaimer = 'AI can make mistakes — verify important answers';
-    const poweredBy = provider === 'chatgpt' ? 'Powered by ChatGPT'
-        : provider === 'deepseek' ? 'Powered by DeepSeek'
-            : 'Powered by Gemini';
+    const poweredBy = provider === 'chatgpt' ? 'Powered by ChatGPT' : 'Powered by Gemini';
     embed.setFooter({
         text: pages.length > 1
             ? `Page ${index + 1} of ${pages.length} · ${poweredBy} · ${disclaimer}`
@@ -952,7 +820,6 @@ export default {
     isAIEnabled,
     aiSetupLines,
     askAI,
-    askDeepSeek,
     answerWithShamela,
     splitAnswerAndCitations,
     buildAIAnswerPages,
