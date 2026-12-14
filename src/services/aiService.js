@@ -58,7 +58,10 @@ const GEMINI_DEFAULT_MODEL = 'gemini-flash-latest';
 // (POST {baseUrl}/chat/completions with a Bearer key), exactly like the
 // Gemini endpoint used below, so the same requestChat() helper serves both.
 // Models: deepseek-chat (fast, default) and deepseek-reasoner (slower
-// thinking model).
+// thinking model). NOTE: api.deepseek.com is PAY-AS-YOU-GO — an account
+// with no credit answers 402 "Insufficient Balance". DEEPSEEK_BASE_URL can
+// point at any OpenAI-compatible provider (e.g. OpenRouter's free DeepSeek
+// endpoints) — see the DEEPSEEK_* section in .env.example.
 const DEEPSEEK_BASE_URL = 'https://api.deepseek.com/v1';
 const DEEPSEEK_DEFAULT_MODEL = 'deepseek-chat';
 
@@ -135,13 +138,14 @@ function cleanModel(raw) {
     return model;
 }
 
-// DeepSeek model names (deepseek-chat, deepseek-reasoner) fail cleanModel's
-// Gemini-only guard on purpose, so they get their own looser cleaner.
+// DeepSeek/OpenRouter model names (deepseek-chat,
+// deepseek/deepseek-chat-v3-0324:free) fail cleanModel's Gemini-only guard
+// on purpose, so they get their own looser cleaner.
 function cleanDeepSeekModel(raw) {
     let model = String(raw ?? '').trim().replace(/\s+/g, '');
     const quoted = model.match(/^("'`])(.*)\1$/);
     if (quoted) model = quoted[2];
-    if (!/^[A-Za-z0-9._-]+$/.test(model)) return null;
+    if (!/^[A-Za-z0-9./_-]+$/.test(model)) return null;
     return model;
 }
 
@@ -193,7 +197,8 @@ export function aiSetupLines() {
         'DEEPSEEK_API_KEY=your-deepseek-key',
         '```',
         '→ Get one at **platform.deepseek.com** (keys start with "sk-"). With both keys set,',
-        'DeepSeek automatically takes over whenever Gemini is unavailable.',
+        'DeepSeek automatically takes over whenever Gemini is unavailable. NOTE: DeepSeek\'s API',
+        'is pay-as-you-go — the account needs a balance (see the DEEPSEEK_* notes in .env.example).',
         '',
         '**Where:** Railway → your service → **Variables** (or `.env` locally).',
     ].join('\n');
@@ -253,7 +258,7 @@ async function requestChat(cfg, question) {
     }
 }
 
-// ── model discovery ──────────────────────────────────────────────────────────
+// ── model discovery ──────────────────────────────────────────────────────    
 // Models that cannot serve chat completions (embeddings, images, audio, ...).
 const NON_CHAT_MODEL = /(embedding|embed$|imagen|-image|nano.?banana|tts|veo|lyria|aqa$|live|robotics|computer-use|guard|moderation|learnlm|robotics|distil|grammarly)/i;
 
@@ -427,6 +432,19 @@ export async function askDeepSeek(question, opts = {}) {
         throw new Error('Missing DEEPSEEK_API_KEY. Get a key at https://platform.deepseek.com, add it in Railway → Variables, then restart.');
     }
 
+    // DeepSeek keys always start with "sk-". Catch the classic copy/paste
+    // accident BEFORE calling the API so the error says exactly what to fix
+    // (an incomplete key reaches api.deepseek.com as 401 "rejected" —
+    // this pre-check turns that into a self-explanatory message).
+    if (cfg.baseUrl.includes('api.deepseek.com') && !cfg.apiKey.startsWith('sk-')) {
+        throw new Error(
+            `DEEPSEEK_API_KEY looks wrong: it starts with "${cfg.apiKey.slice(0, 5)}" (len ${cfg.apiKey.length}) ` +
+            'but DeepSeek keys ALWAYS start with "sk-". Re-copy the FULL key from platform.deepseek.com → API Keys ' +
+            '(press the copy button — selecting the text by hand easily misses the "sk-" beginning), ' +
+            're-paste it in Railway → Variables, then redeploy.',
+        );
+    }
+
     // 429 = rate limited: same retry policy as Gemini (shorter default —
     // DeepSeek is only ever the fallback, so the user is already waiting).
     const MAX_429_RETRIES = Number(process.env.DEEPSEEK_429_RETRIES || 2);
@@ -438,6 +456,18 @@ export async function askDeepSeek(question, opts = {}) {
             if (!answer) throw new Error('DeepSeek returned an empty answer.');
             return answer;
         } catch (error) {
+            // 402 = the DeepSeek ACCOUNT is out of credit (their API is
+            // pay-as-you-go). Not a code or key problem: top up on their
+            // site, or switch DEEPSEEK_BASE_URL to a free OpenRouter
+            // endpoint (see the DEEPSEEK_* notes in .env.example).
+            if (error.statusCode === 402) {
+                throw new Error(
+                    'DeepSeek says this account has no balance (402 Insufficient Balance). ' +
+                    'Their API is pay-as-you-go: add funds at platform.deepseek.com → Top up ' +
+                    '(a few dollars last a long time as a fallback), or point DEEPSEEK_BASE_URL at a free ' +
+                    'OpenRouter endpoint — see the DEEPSEEK_* notes in .env.example.',
+                );
+            }
             if (error.statusCode === 429 && fourTwoNines < MAX_429_RETRIES) {
                 fourTwoNines += 1;
                 const waitMs = error.retryAfterMs ?? 2000 * fourTwoNines;
@@ -450,7 +480,9 @@ export async function askDeepSeek(question, opts = {}) {
                 const masked = shown ? `${shown.slice(0, 5)}…${shown.slice(-4)} (len ${shown.length})` : '(empty)';
                 const friendly = new Error(
                     `The DeepSeek API rejected the key (sent: ${masked}). ` +
-                    'Check DEEPSEEK_API_KEY in Railway → Variables for extra quotes, spaces, or a half-pasted key, then restart.',
+                    'Check DEEPSEEK_API_KEY in Railway → Variables: it must be the FULL key starting with "sk-" ' +
+                    '(or an OpenRouter key when DEEPSEEK_BASE_URL points at OpenRouter), ' +
+                    'with no extra quotes, spaces, or a half-pasted end — then redeploy.',
                 );
                 friendly.statusCode = error.statusCode;
                 throw friendly;
