@@ -1,9 +1,9 @@
-// ask.js — /ask <question>: detailed AI answers powered by your Gemini API
-// key (GEMINI_API_KEY) set in Railway Variables — or, when ChatGPT browser
-// mode is enabled (AI_CHATGPT_BROWSER=true), by ChatGPT first with Gemini
-// as the automatic fallback. Answers are grounded in Al-Maktaba Al-Shamela
-// (shamela.ws) passages when available, paginated with buttons, and end
-// with a Sources & Citations page.
+// ask.js — /ask <question>: detailed AI answers. Provider chain: ChatGPT
+// browser mode (optional) → Gemini → NVIDIA Nemotron → DeepSeek — the two
+// backups only answer when Gemini is unavailable. Keys come from Railway
+// Variables (GEMINI_API_KEY, NVIDIA_API_KEY, DEEPSEEK_API_KEY). Answers are
+// grounded in Al-Maktaba Al-Shamela (shamela.ws) passages when available,
+// paginated with buttons, and end with a Sources & Citations page.
 // You can also just @mention the bot or reply to one of its messages.
 import { SlashCommandBuilder } from 'discord.js';
 import { InteractionHelper } from '../../utils/interactionHelper.js';
@@ -19,7 +19,7 @@ export default {
 
     data: new SlashCommandBuilder()
         .setName('ask')
-        .setDescription('Ask the AI a detailed question (ChatGPT/Gemini + Shamela library)')
+        .setDescription('Ask the AI a detailed question (ChatGPT/Gemini/Nemotron/DeepSeek + Shamela)')
         .setDMPermission(false)
         .addStringOption((option) =>
             option
