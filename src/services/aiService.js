@@ -1,20 +1,24 @@
-// aiService.js — TitanBot AI answers. Default provider: Gemini (free API
-// key). Optional first choice: ChatGPT browser mode (AI_CHATGPT_BROWSER=true)
-// — when enabled it answers first, and Gemini is the automatic fallback for
-// every ChatGPT failure (Cloudflare, timeout, expired session, full queue).
+// aiService.js — TitanBot AI answers. Provider chain (first available wins,
+// every failure falls through to the next provider):
+//   1. ChatGPT browser mode (AI_CHATGPT_BROWSER=true) — optional first choice;
+//   2. Gemini (GEMINI_API_KEY) — the primary API provider, free key;
+//   3. NVIDIA Nemotron (NVIDIA_API_KEY) — backup, ONLY used when Gemini is
+//      unavailable (missing key, rejected key, quota, timeout, model trouble);
+//   4. DeepSeek (DEEPSEEK_API_KEY) — last-resort backup, ONLY used when
+//      Gemini AND Nemotron failed. Pay-per-use API: the account needs credit.
+// The bot never goes silent while any key is configured.
 //
-// One key is all you need: GEMINI_API_KEY (free from
-// https://aistudio.google.com/apikey, starts with "AIza"). Set it in
-// Railway → Variables (or .env locally) and the model and Google's
-// OpenAI-compatible endpoint are used automatically.
+// Gemini: one free key is all you need (https://aistudio.google.com/apikey,
+// starts with "AIza"). Set it in Railway → Variables (or .env locally) and
+// the model and Google's OpenAI-compatible endpoint are used automatically.
 //
 // How answers are produced:
 //   1. the question is searched in Al-Maktaba Al-Shamela (shamela.ws) —
 //      real book passages (tafsir, hadith, fiqh...) become AI sources;
-//   2. an AI is asked for a DETAILED, structured answer grounded in those
-//      passages — ChatGPT first when AI_CHATGPT_BROWSER=true (typed into
-//      chatgpt.com in a headless Chromium tab, see chatgptBrowserService.js),
-//      Gemini otherwise / as the automatic fallback;
+//   2. the provider chain is asked for a DETAILED, structured answer
+//      grounded in those passages — the API providers also receive an
+//      explicit "all answers must be very detailed" instruction in the
+//      system prompt (AI_DETAILED_INSTRUCTION overrides the wording);
 //   3. the answer is split into embed pages with ⬅️ ➡️ buttons, and the
 //      citations (AI sources + the Shamela passages used) get their own
 //      "Sources & Citations" page.
@@ -32,7 +36,8 @@
 //      process lifetime.
 // Optional tuning: AI_MODEL, AI_MAX_TOKENS, AI_TIMEOUT_MS, AI_SYSTEM_PROMPT,
 // AI_429_RETRIES, AI_SHAMELA, AI_SHAMELA_RESULTS, AI_SHAMELA_TIMEOUT_MS,
-// plus the AI_CHATGPT_* browser-mode variables (see .env.example and
+// AI_DETAILED_INSTRUCTION, the NVIDIA_*/DEEPSEEK_* backup variables and the
+// AI_CHATGPT_* browser-mode variables (see .env.example and
 // docs/chatgpt-browser-setup.md).
 
 import { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, ComponentType, MessageFlags } from 'discord.js';
@@ -50,6 +55,12 @@ const SHAMELA_RESULT_LIMIT = Number(process.env.AI_SHAMELA_RESULTS || 4);
 
 const GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/openai';
 const GEMINI_DEFAULT_MODEL = 'gemini-flash-latest';
+
+// Backup providers (OpenAI-compatible APIs) — called only when Gemini fails.
+const NEMOTRON_BASE_URL = 'https://integrate.api.nvidia.com/v1';
+const NEMOTRON_DEFAULT_MODEL = 'nvidia/llama-3.1-nemotron-70b-instruct';
+const DEEPSEEK_BASE_URL = 'https://api.deepseek.com/v1';
+const DEEPSEEK_DEFAULT_MODEL = 'deepseek-chat';
 
 const DEFAULT_SYSTEM_PROMPT = [
     'You are TitanBot, the server\'s AI assistant. Give accurate, well-structured and DETAILED answers.',
@@ -92,6 +103,21 @@ function withChatGPTStyle(prompt) {
     return `${style}\n\n${prefix ? `${prefix}\n\n` : ''}${prompt}`;
 }
 
+// Explicit instruction the owner asked to send with EVERY API call to the
+// backup providers (NVIDIA Nemotron + DeepSeek): all answers must be very
+// detailed. AI_DETAILED_INSTRUCTION overrides the exact wording.
+const DETAILED_ANSWER_INSTRUCTION = String(process.env.AI_DETAILED_INSTRUCTION || '').trim()
+    || 'IMPORTANT: All answers must be VERY DETAILED. Give the direct answer up front, then develop it fully — background, reasoning, step-by-step details, examples, differences of opinion and practical notes. Never reply with a short one-liner unless the user explicitly asks for brevity.';
+
+// Backup providers get the same persona + citation rules as Gemini, plus
+// the explicit very-detailed instruction. NVIDIA_SYSTEM_PROMPT /
+// DEEPSEEK_SYSTEM_PROMPT replace the whole prompt.
+function backupSystemPrompt(envVar) {
+    const custom = String(process.env[envVar] || '').trim();
+    if (custom) return custom;
+    return `${DEFAULT_SYSTEM_PROMPT}\n\n${DETAILED_ANSWER_INSTRUCTION}`;
+}
+
 // Keys are pasted by hand into Railway Variables or .env — strip the usual
 // paste accidents (quotes, spaces, newlines) before the key is ever sent.
 function cleanKey(raw) {
@@ -103,6 +129,14 @@ function cleanKey(raw) {
 
 function geminiKey() {
     return cleanKey(process.env.GEMINI_API_KEY || '');
+}
+
+function nemotronKey() {
+    return cleanKey(process.env.NVIDIA_API_KEY || '');
+}
+
+function deepseekKey() {
+    return cleanKey(process.env.DEEPSEEK_API_KEY || '');
 }
 
 // AI_MODEL suffers the same paste accidents as keys ("gemini-2.5-flash" with
@@ -133,11 +167,44 @@ function aiConfig() {
     };
 }
 
-/** True when AI can answer at all: a Gemini key, or ChatGPT browser mode
- * enabled with a usable session (Gemini is the automatic fallback either
- * way). */
+// Human-friendly key preview for error messages: nvapi-ab…Xyz2 (len 40).
+function maskKey(key) {
+    const shown = String(key || '');
+    return shown ? `${shown.slice(0, 6)}…${shown.slice(-4)} (len ${shown.length})` : '(empty)';
+}
+
+// Backup provider configs (OpenAI-compatible; same request shape as Gemini).
+// Slightly larger default timeout: big instruct models can be slow to write
+// very detailed answers.
+function nemotronConfig() {
+    return {
+        apiKey: nemotronKey(),
+        provider: 'nemotron',
+        baseUrl: String(process.env.NVIDIA_BASE_URL || NEMOTRON_BASE_URL).replace(/\/+$/, ''),
+        model: String(process.env.NVIDIA_MODEL || NEMOTRON_DEFAULT_MODEL).trim(),
+        systemPrompt: backupSystemPrompt('NVIDIA_SYSTEM_PROMPT'),
+        maxTokens: Number(process.env.NVIDIA_MAX_TOKENS || process.env.AI_MAX_TOKENS || 2000),
+        timeoutMs: Number(process.env.NVIDIA_TIMEOUT_MS || process.env.AI_TIMEOUT_MS || 90000),
+    };
+}
+
+function deepseekConfig() {
+    return {
+        apiKey: deepseekKey(),
+        provider: 'deepseek',
+        baseUrl: String(process.env.DEEPSEEK_BASE_URL || DEEPSEEK_BASE_URL).replace(/\/+$/, ''),
+        model: String(process.env.DEEPSEEK_MODEL || DEEPSEEK_DEFAULT_MODEL).trim(),
+        systemPrompt: backupSystemPrompt('DEEPSEEK_SYSTEM_PROMPT'),
+        maxTokens: Number(process.env.DEEPSEEK_MAX_TOKENS || process.env.AI_MAX_TOKENS || 2000),
+        timeoutMs: Number(process.env.DEEPSEEK_TIMEOUT_MS || process.env.AI_TIMEOUT_MS || 90000),
+    };
+}
+
+/** True when AI can answer at all: a Gemini key, a Nemotron key, a DeepSeek
+ * key, or ChatGPT browser mode enabled with a usable session — the chain
+ * always ends somewhere useful. */
 export function isAIEnabled() {
-    return Boolean(geminiKey() || chatGPTBrowserEnabled());
+    return Boolean(geminiKey() || nemotronKey() || deepseekKey() || chatGPTBrowserEnabled());
 }
 
 /** Human-readable setup help for the "AI is not configured" embed. */
@@ -151,6 +218,10 @@ export function aiSetupLines() {
         '→ Get one at **aistudio.google.com/apikey** (keys start with "AIza").',
         'The newest **Gemini Flash** model is picked automatically (override with AI_MODEL).',
         '',
+        'Optional backup providers (used only when Gemini is unavailable):',
+        '- **NVIDIA Nemotron** — NVIDIA_API_KEY, free at **build.nvidia.com** (keys start with "nvapi-")',
+        '- **DeepSeek** — DEEPSEEK_API_KEY, pay-per-use at **platform.deepseek.com** (keys start with "sk-")',
+        '',
         'Alternative: **ChatGPT browser mode** — the bot types questions into',
         'chatgpt.com with a saved session (AI_CHATGPT_BROWSER=true +',
         'AI_CHATGPT_SESSION_JSON_B64, see docs/chatgpt-browser-setup.md);',
@@ -160,7 +231,7 @@ export function aiSetupLines() {
     ].join('\n');
 }
 
-async function requestChat(cfg, question) {
+async function requestChat(cfg, question, label = 'Gemini') {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), cfg.timeoutMs);
     try {
@@ -196,7 +267,7 @@ async function requestChat(cfg, question) {
             } catch {
                 // keep detail empty
             }
-            const error = new Error(`Gemini API returned ${response.status}${detail ? `: ${detail}` : ''}`);
+            const error = new Error(`${label} API returned ${response.status}${detail ? `: ${detail}` : ''}`);
             error.statusCode = response.status;
             error.detail = detail || '';
             if (response.status === 429) {
@@ -329,8 +400,7 @@ export async function askAI(question, opts = {}) {
                 continue;
             }
             if (error.statusCode === 401 || error.statusCode === 403) {
-                const shown = cfg.apiKey;
-                const masked = shown ? `${shown.slice(0, 6)}…${shown.slice(-4)} (len ${shown.length})` : '(empty)';
+                const masked = maskKey(cfg.apiKey);
                 const friendly = new Error(
                     `The Gemini API rejected the key (sent: ${masked}). ` +
                     'Check GEMINI_API_KEY in Railway → Variables for extra quotes, spaces, or a half-pasted key, then restart.',
@@ -374,6 +444,86 @@ export async function askAI(question, opts = {}) {
     }
 }
 
+/**
+ * Ask NVIDIA Nemotron (NVIDIA NIM, OpenAI-compatible) for an answer.
+ * Backup provider: only called when Gemini itself failed. The system prompt
+ * carries the explicit "all answers must be very detailed" instruction.
+ * Get a free key at https://build.nvidia.com (keys start with "nvapi-").
+ * Throws on failure.
+ */
+export async function askNemotron(question) {
+    const cfg = nemotronConfig();
+    if (!cfg.apiKey) {
+        throw new Error('Missing NVIDIA_API_KEY. Get a free key at https://build.nvidia.com (keys start with "nvapi-"), add it in Railway → Variables, then restart.');
+    }
+    if (typeof fetch !== 'function') {
+        throw new Error('This Node.js version has no fetch(). Deploy on Node 18+.');
+    }
+    try {
+        const answer = await requestChat(cfg, question, 'NVIDIA Nemotron API');
+        if (!answer) throw new Error('NVIDIA Nemotron returned an empty answer.');
+        return answer;
+    } catch (error) {
+        if (error.statusCode === 401 || error.statusCode === 403) {
+            const friendly = new Error(
+                `The NVIDIA Nemotron API rejected the key (sent: ${maskKey(cfg.apiKey)}). ` +
+                'Check NVIDIA_API_KEY in Railway → Variables — it must start with "nvapi-" and be pasted in full.',
+            );
+            friendly.statusCode = error.statusCode;
+            throw friendly;
+        }
+        if (error.statusCode === 404) {
+            const friendly = new Error(
+                `NVIDIA Nemotron refused model "${cfg.model}" (404). ` +
+                'Check https://build.nvidia.com/explore for current model ids and set NVIDIA_MODEL in Railway → Variables, then restart.',
+            );
+            friendly.statusCode = 404;
+            throw friendly;
+        }
+        throw error;
+    }
+}
+
+/**
+ * Ask DeepSeek for an answer (OpenAI-compatible, default model
+ * deepseek-chat). Backup provider: only called when Gemini AND Nemotron
+ * failed. NOTE: the DeepSeek API is pay-per-use with no free tier — a 402
+ * error means the account is out of credit (top up at
+ * https://platform.deepseek.com). Throws on failure.
+ */
+export async function askDeepSeek(question) {
+    const cfg = deepseekConfig();
+    if (!cfg.apiKey) {
+        throw new Error('Missing DEEPSEEK_API_KEY. Get a key at https://platform.deepseek.com (keys start with "sk-"), add it in Railway → Variables, then restart. The DeepSeek API is pay-per-use — the account needs credit.');
+    }
+    if (typeof fetch !== 'function') {
+        throw new Error('This Node.js version has no fetch(). Deploy on Node 18+.');
+    }
+    try {
+        const answer = await requestChat(cfg, question, 'DeepSeek API');
+        if (!answer) throw new Error('DeepSeek returned an empty answer.');
+        return answer;
+    } catch (error) {
+        if (error.statusCode === 401 || error.statusCode === 403) {
+            const friendly = new Error(
+                `The DeepSeek API rejected the key (sent: ${maskKey(cfg.apiKey)}). ` +
+                'Check DEEPSEEK_API_KEY in Railway → Variables — it must start with "sk-" and be pasted in full.',
+            );
+            friendly.statusCode = error.statusCode;
+            throw friendly;
+        }
+        if (error.statusCode === 402) {
+            const friendly = new Error(
+                'DeepSeek says the account has no credit (402). The DeepSeek API is pay-per-use with no free tier — ' +
+                'top up at https://platform.deepseek.com (Top up → API top-up), or remove DEEPSEEK_API_KEY to skip this provider.',
+            );
+            friendly.statusCode = 402;
+            throw friendly;
+        }
+        throw error;
+    }
+}
+
 // ── Shamela grounding ────────────────────────────────────────────────────────
 
 // Build the user-message context block fed to the AI alongside the question.
@@ -399,11 +549,14 @@ function shamelaContextBlock(search) {
 /**
  * Full answering pipeline: Shamela search → detailed AI answer grounded in
  * the passages found. Never lets a Shamela failure break the answer — the
- * AI is simply asked without library context. Provider chain:
+ * AI is simply asked without library context. Provider chain (every failure
+ * falls through to the next one):
  *   1. ChatGPT browser mode, when AI_CHATGPT_BROWSER=true;
  *   2. Gemini — the primary API provider and the automatic fallback for
  *      every ChatGPT failure (rate limit does not apply here: ChatGPT mode
- *      never throws, it resolves to ok:false and falls through).
+ *      never throws, it resolves to ok:false and falls through);
+ *   3. NVIDIA Nemotron — backup, ONLY when Gemini itself failed;
+ *   4. DeepSeek — last resort, ONLY when Gemini AND Nemotron failed.
  *
  * @returns {Promise<{raw: string, shamela: object|null, provider: string}>}
  */
@@ -438,12 +591,58 @@ export async function answerWithShamela(question) {
     }
 
     // Gemini API provider: the primary when ChatGPT mode is off, and the
-    // automatic fallback for every ChatGPT failure. With ChatGPT mode on
-    // but no GEMINI_API_KEY configured, askAI throws the friendly setup
-    // message so the owner knows exactly which variable is missing.
+    // automatic fallback for every ChatGPT failure. When GEMINI itself
+    // fails (missing/rejected key, quota, timeout, model trouble) the
+    // backup providers below take over.
     const prompt = context ? `${text}\n\n${context}` : text;
-    const raw = await askAI(prompt);
-    return { raw, shamela: search, provider: 'gemini' };
+
+    let geminiError = null;
+    try {
+        const raw = await askAI(prompt);
+        return { raw, shamela: search, provider: 'gemini' };
+    } catch (error) {
+        geminiError = error;
+        logger.warn(`[ai] Gemini unavailable (${error.message}) — trying backup providers`);
+    }
+
+    // Backup 1: NVIDIA Nemotron — never tried while Gemini is healthy.
+    let nemotronError = null;
+    if (nemotronKey()) {
+        try {
+            const raw = await askNemotron(prompt);
+            logger.info('[ai] answered via NVIDIA Nemotron (Gemini was unavailable)');
+            return { raw, shamela: search, provider: 'nemotron' };
+        } catch (error) {
+            nemotronError = error;
+            logger.warn(`[ai] Nemotron unavailable (${error.message}) — trying DeepSeek`);
+        }
+    }
+
+    // Backup 2: DeepSeek — the last resort, only when Gemini AND Nemotron
+    // failed. Pay-per-use: a 402 "no credit" error simply skips it.
+    let deepseekError = null;
+    if (deepseekKey()) {
+        try {
+            const raw = await askDeepSeek(prompt);
+            logger.info('[ai] answered via DeepSeek (Gemini was unavailable)');
+            return { raw, shamela: search, provider: 'deepseek' };
+        } catch (error) {
+            deepseekError = error;
+            logger.warn(`[ai] DeepSeek unavailable (${error.message})`);
+        }
+    }
+
+    // Nothing worked. When no backup was even tried (no keys configured),
+    // rethrow Gemini's own friendly error untouched. Otherwise surface
+    // every provider that was tried so the owner sees exactly which
+    // variable/key to fix.
+    if (!nemotronError && !deepseekError) throw geminiError;
+    const parts = [`Gemini: ${geminiError.message}`];
+    if (nemotronError) parts.push(`NVIDIA Nemotron: ${nemotronError.message}`);
+    if (deepseekError) parts.push(`DeepSeek: ${deepseekError.message}`);
+    const combined = new Error(parts.join(' | '));
+    combined.statusCode = geminiError.statusCode;
+    throw combined;
 }
 
 // ---------------------------------------------------------------- formatting
@@ -627,6 +826,14 @@ export function buildAIAnswerPages(answer, citationLines, opts = {}) {
 
 // ---------------------------------------------------------------- embeds
 
+// Footer label per provider — the footer says who actually answered.
+const PROVIDER_LABELS = {
+    chatgpt: 'Powered by ChatGPT',
+    gemini: 'Powered by Gemini',
+    nemotron: 'Powered by NVIDIA Nemotron',
+    deepseek: 'Powered by DeepSeek',
+};
+
 function renderPage(pages, index, { botIconURL = null, provider = 'gemini' } = {}) {
     const page = pages[index];
     const isSources = page.kind === 'sources';
@@ -641,7 +848,7 @@ function renderPage(pages, index, { botIconURL = null, provider = 'gemini' } = {
     }
 
     const disclaimer = 'AI can make mistakes — verify important answers';
-    const poweredBy = provider === 'chatgpt' ? 'Powered by ChatGPT' : 'Powered by Gemini';
+    const poweredBy = PROVIDER_LABELS[provider] || PROVIDER_LABELS.gemini;
     embed.setFooter({
         text: pages.length > 1
             ? `Page ${index + 1} of ${pages.length} · ${poweredBy} · ${disclaimer}`
@@ -820,6 +1027,8 @@ export default {
     isAIEnabled,
     aiSetupLines,
     askAI,
+    askNemotron,
+    askDeepSeek,
     answerWithShamela,
     splitAnswerAndCitations,
     buildAIAnswerPages,
