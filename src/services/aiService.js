@@ -3,7 +3,13 @@
 //   1. ChatGPT browser mode (AI_CHATGPT_BROWSER=true) — optional first choice;
 //   2. Gemini (GEMINI_API_KEY) — the primary API provider, free key;
 //   3. NVIDIA Nemotron (NVIDIA_API_KEY) — backup, ONLY used when Gemini is
-//      unavailable (missing key, rejected key, quota, timeout, model trouble);
+//      unavailable (missing key, rejected key, quota, timeout, model trouble).
+//      Default model: Nemotron 3.5 Lightning (nvidia/nemotron-3.5-lightning-30b-a3b),
+//      a THINKING model — the request carries NVIDIA's recommended settings
+//      (temperature 1, top_p 0.95, chat_template_kwargs.enable_thinking,
+//      reasoning_budget 16384, max_tokens 16384); the hidden
+//      reasoning_content/<think> block is stripped and only the final answer
+//      reaches Discord;
 //   4. DeepSeek (DEEPSEEK_API_KEY) — last-resort backup, ONLY used when
 //      Gemini AND Nemotron failed. Pay-per-use API: the account needs credit.
 // The bot never goes silent while any key is configured.
@@ -33,12 +39,15 @@
 //   3. on 404 / "unexpected model name format", lists the models the key
 //      can actually use (GET /v1beta/openai/models) and retries once with
 //      the best available model. The discovered model is cached for the
-//      process lifetime.
+//      process lifetime. NVIDIA Nemotron gets the same auto-heal: on a 404
+//      the NIM /models list is consulted and the newest nemotron id is
+//      tried once.
 // Optional tuning: AI_MODEL, AI_MAX_TOKENS, AI_TIMEOUT_MS, AI_SYSTEM_PROMPT,
 // AI_429_RETRIES, AI_SHAMELA, AI_SHAMELA_RESULTS, AI_SHAMELA_TIMEOUT_MS,
-// AI_DETAILED_INSTRUCTION, the NVIDIA_*/DEEPSEEK_* backup variables and the
-// AI_CHATGPT_* browser-mode variables (see .env.example and
-// docs/chatgpt-browser-setup.md).
+// AI_DETAILED_INSTRUCTION, the NVIDIA_*/DEEPSEEK_* backup variables (incl.
+// NVIDIA_ENABLE_THINKING, NVIDIA_REASONING_BUDGET, NVIDIA_TEMPERATURE,
+// NVIDIA_TOP_P) and the AI_CHATGPT_* browser-mode variables (see
+// .env.example and docs/chatgpt-browser-setup.md).
 
 import { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, ComponentType, MessageFlags } from 'discord.js';
 import { logger } from '../utils/logger.js';
@@ -58,7 +67,17 @@ const GEMINI_DEFAULT_MODEL = 'gemini-flash-latest';
 
 // Backup providers (OpenAI-compatible APIs) — called only when Gemini fails.
 const NEMOTRON_BASE_URL = 'https://integrate.api.nvidia.com/v1';
-const NEMOTRON_DEFAULT_MODEL = 'nvidia/llama-3.1-nemotron-70b-instruct';
+// Nemotron 3.5 Lightning is NVIDIA's current fast reasoning model and the
+// default for this backup. It is a THINKING model: it reasons in a hidden
+// reasoning_content field (or a <think> block) before writing the final
+// answer, so the old 70b-instruct defaults (2000 max tokens, no thinking
+// controls) starved it — empty answers and 404s. The settings below mirror
+// NVIDIA's own sample request for the model.
+const NEMOTRON_DEFAULT_MODEL = 'nvidia/nemotron-3.5-lightning-30b-a3b';
+const NEMOTRON_DEFAULT_MAX_TOKENS = 16384;
+const NEMOTRON_TEMPERATURE = 1;
+const NEMOTRON_TOP_P = 0.95;
+const NEMOTRON_DEFAULT_TIMEOUT_MS = 180000;
 const DEEPSEEK_BASE_URL = 'https://api.deepseek.com/v1';
 const DEEPSEEK_DEFAULT_MODEL = 'deepseek-chat';
 
@@ -122,7 +141,7 @@ function backupSystemPrompt(envVar) {
 // paste accidents (quotes, spaces, newlines) before the key is ever sent.
 function cleanKey(raw) {
     let key = String(raw ?? '').replace(/\s+/g, '');
-    const quoted = key.match(/^(["'`])(.*)\1$/);
+    const quoted = key.match(/^("'`])(.*)\1$/);
     if (quoted) key = quoted[2];
     return key;
 }
@@ -146,7 +165,7 @@ function deepseekKey() {
 // of the default.
 function cleanModel(raw) {
     let model = String(raw ?? '').trim().replace(/\s+/g, '');
-    const quoted = model.match(/^(["'`])(.*)\1$/);
+    const quoted = model.match(/^("'`])(.*)\1$/);
     if (quoted) model = quoted[2];
     if (model.toLowerCase().startsWith('models/')) model = model.slice(7);
     if (!/^[A-Za-z0-9._-]+$/.test(model)) return null;
@@ -173,18 +192,32 @@ function maskKey(key) {
     return shown ? `${shown.slice(0, 6)}…${shown.slice(-4)} (len ${shown.length})` : '(empty)';
 }
 
-// Backup provider configs (OpenAI-compatible; same request shape as Gemini).
-// Slightly larger default timeout: big instruct models can be slow to write
-// very detailed answers.
+// Backup provider config for NVIDIA Nemotron (OpenAI-compatible NIM API).
+// Thinking-model controls ride as top-level NIM extras in extraBody — they
+// are merged into the JSON request body by requestChat() exactly like the
+// extra_body of NVIDIA's OpenAI-client sample.
 function nemotronConfig() {
+    const enableThinking = String(process.env.NVIDIA_ENABLE_THINKING ?? 'true').toLowerCase() !== 'false';
+    // NVIDIA's sample request for Nemotron 3.5 Lightning: temperature 1,
+    // top_p 0.95, max_tokens 16384 and a matching reasoning budget — a
+    // thinking model needs room for hidden reasoning before the answer.
+    const maxTokens = Number(process.env.NVIDIA_MAX_TOKENS || NEMOTRON_DEFAULT_MAX_TOKENS);
+    const reasoningBudget = Number(process.env.NVIDIA_REASONING_BUDGET || maxTokens);
+    const extraBody = { chat_template_kwargs: { enable_thinking: enableThinking } };
+    if (enableThinking && Number.isFinite(reasoningBudget) && reasoningBudget > 0) {
+        extraBody.reasoning_budget = reasoningBudget;
+    }
     return {
         apiKey: nemotronKey(),
         provider: 'nemotron',
         baseUrl: String(process.env.NVIDIA_BASE_URL || NEMOTRON_BASE_URL).replace(/\/+$/, ''),
         model: String(process.env.NVIDIA_MODEL || NEMOTRON_DEFAULT_MODEL).trim(),
         systemPrompt: backupSystemPrompt('NVIDIA_SYSTEM_PROMPT'),
-        maxTokens: Number(process.env.NVIDIA_MAX_TOKENS || process.env.AI_MAX_TOKENS || 2000),
-        timeoutMs: Number(process.env.NVIDIA_TIMEOUT_MS || process.env.AI_TIMEOUT_MS || 90000),
+        maxTokens,
+        timeoutMs: Number(process.env.NVIDIA_TIMEOUT_MS || NEMOTRON_DEFAULT_TIMEOUT_MS),
+        temperature: Number(process.env.NVIDIA_TEMPERATURE || NEMOTRON_TEMPERATURE),
+        topP: Number(process.env.NVIDIA_TOP_P || NEMOTRON_TOP_P),
+        extraBody,
     };
 }
 
@@ -219,7 +252,8 @@ export function aiSetupLines() {
         'The newest **Gemini Flash** model is picked automatically (override with AI_MODEL).',
         '',
         'Optional backup providers (used only when Gemini is unavailable):',
-        '- **NVIDIA Nemotron** — NVIDIA_API_KEY, free at **build.nvidia.com** (keys start with "nvapi-")',
+        '- **NVIDIA Nemotron** — NVIDIA_API_KEY, free at **build.nvidia.com** (keys start with "nvapi-");',
+        '  defaults to the Nemotron 3.5 Lightning thinking model with NVIDIA\'s recommended settings',
         '- **DeepSeek** — DEEPSEEK_API_KEY, pay-per-use at **platform.deepseek.com** (keys start with "sk-")',
         '',
         'Alternative: **ChatGPT browser mode** — the bot types questions into',
@@ -231,10 +265,46 @@ export function aiSetupLines() {
     ].join('\n');
 }
 
+// Thinking models (Nemotron 3.5 Lightning, DeepSeek-R1-style providers...)
+// return the hidden reasoning either as a separate message.reasoning_content
+// field or inline in content as a <think>…</think> block. The user only
+// ever sees the final answer: strip the reasoning, and if the model wrote
+// reasoning only, fall back to it so the question still gets a reply.
+function stripThinking(text) {
+    return String(text || '')
+        .replace(/<think>[\s\S]*?<\/think>/gi, '')
+        .replace(/^\s*<think>[\s\S]*$/i, '')
+        .trim();
+}
+
+function extractMessageText(data) {
+    const choice = data?.choices?.[0];
+    const message = choice?.message;
+    if (!message) return { answer: '', finishReason: choice?.finish_reason || null };
+    const answer = stripThinking(message.content) || stripThinking(message.reasoning_content);
+    return { answer, finishReason: choice?.finish_reason || null };
+}
+
 async function requestChat(cfg, question, label = 'Gemini') {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), cfg.timeoutMs);
     try {
+        const body = {
+            model: cfg.model,
+            max_tokens: cfg.maxTokens,
+            messages: [
+                { role: 'system', content: cfg.systemPrompt },
+                { role: 'user', content: question },
+            ],
+        };
+        // Optional sampling overrides (Nemotron 3.5 Lightning: temperature 1, top_p 0.95).
+        if (Number.isFinite(cfg.temperature)) body.temperature = cfg.temperature;
+        if (Number.isFinite(cfg.topP)) body.top_p = cfg.topP;
+        // Provider-specific top-level extras — for NVIDIA NIM the thinking
+        // controls ride here: chat_template_kwargs.enable_thinking +
+        // reasoning_budget (the extra_body of NVIDIA's OpenAI-client sample).
+        if (cfg.extraBody && typeof cfg.extraBody === 'object') Object.assign(body, cfg.extraBody);
+
         const response = await fetch(`${cfg.baseUrl}/chat/completions`, {
             method: 'POST',
             signal: controller.signal,
@@ -242,14 +312,7 @@ async function requestChat(cfg, question, label = 'Gemini') {
                 'Content-Type': 'application/json',
                 Authorization: `Bearer ${cfg.apiKey}`,
             },
-            body: JSON.stringify({
-                model: cfg.model,
-                max_tokens: cfg.maxTokens,
-                messages: [
-                    { role: 'system', content: cfg.systemPrompt },
-                    { role: 'user', content: question },
-                ],
-            }),
+            body: JSON.stringify(body),
         });
 
         if (!response.ok) {
@@ -279,7 +342,17 @@ async function requestChat(cfg, question, label = 'Gemini') {
         }
 
         const data = await response.json();
-        return data?.choices?.[0]?.message?.content?.trim() || '';
+        const { answer, finishReason } = extractMessageText(data);
+        if (!answer) {
+            const starved = finishReason === 'length';
+            const hint = starved
+                ? (cfg.provider === 'nemotron'
+                    ? ' — finish_reason=length: the whole max_tokens budget went to hidden reasoning. Raise NVIDIA_MAX_TOKENS (e.g. 16384) in Railway → Variables.'
+                    : ' — finish_reason=length: the whole max_tokens budget was used; raise this provider\'s max-tokens variable.')
+                : '';
+            throw new Error(`${label} returned an empty answer${hint}.`);
+        }
+        return answer;
     } finally {
         clearTimeout(timer);
     }
@@ -355,6 +428,35 @@ async function discoverModel(cfg) {
     }
 }
 
+// Nemotron model ids rotate quickly on build.nvidia.com (llama-3.1-nemotron-70b
+// → nemotron-3.5-lightning-30b-a3b → ...). A 404 "model not found" is solved
+// like Gemini's: NIM is OpenAI-compatible, so GET /models lists the ids the
+// key can use and the newest nemotron id is tried once. Cached for the
+// process lifetime.
+let nemotronModelCache = null;
+
+async function discoverNemotronModel(cfg) {
+    try {
+        const response = await fetch(`${cfg.baseUrl}/models`, {
+            headers: { Authorization: `Bearer ${cfg.apiKey}` },
+            signal: AbortSignal.timeout(15000),
+        });
+        if (!response.ok) return null;
+        const body = await response.json();
+        const list = Array.isArray(body) ? body : body?.data;
+        if (!Array.isArray(list)) return null;
+        const ids = list.map((m) => m?.id).filter(Boolean);
+        const nemotrons = ids.filter((id) => /nemotron/i.test(id));
+        // Prefer Nemotron ids, fall back to any NVIDIA-hosted model id.
+        const pool = nemotrons.length ? nemotrons : ids.filter((id) => /^nvidia\//i.test(id));
+        if (!pool.length) return null;
+        // Newest version first (versionOf/newer are shared with the Gemini picker).
+        return pool.reduce((best, id) => (newer(versionOf(id), versionOf(best)) ? id : best), pool[0]);
+    } catch {
+        return null;
+    }
+}
+
 /**
  * Ask Gemini for an answer. Throws on failure.
  * `opts.systemPrompt` overrides the persona (used by answerWithShamela to
@@ -388,9 +490,7 @@ export async function askAI(question, opts = {}) {
 
     for (;;) {
         try {
-            const answer = await requestChat(cfg, question);
-            if (!answer) throw new Error('Gemini returned an empty answer.');
-            return answer;
+            return await requestChat(cfg, question);
         } catch (error) {
             if (error.statusCode === 429 && fourTwoNines < MAX_429_RETRIES) {
                 fourTwoNines += 1;
@@ -448,8 +548,14 @@ export async function askAI(question, opts = {}) {
  * Ask NVIDIA Nemotron (NVIDIA NIM, OpenAI-compatible) for an answer.
  * Backup provider: only called when Gemini itself failed. The system prompt
  * carries the explicit "all answers must be very detailed" instruction.
- * Get a free key at https://build.nvidia.com (keys start with "nvapi-").
- * Throws on failure.
+ * Default model: Nemotron 3.5 Lightning (nvidia/nemotron-3.5-lightning-30b-a3b),
+ * a THINKING model — the request sends NVIDIA's recommended settings
+ * (temperature 1, top_p 0.95, chat_template_kwargs.enable_thinking,
+ * reasoning_budget, max_tokens 16384) and only the final answer is
+ * returned; hidden reasoning_content/<think> text is stripped. On a 404
+ * the key's /models list is consulted once and the newest nemotron id is
+ * tried. Get a free key at https://build.nvidia.com (keys start with
+ * "nvapi-"). Throws on failure.
  */
 export async function askNemotron(question) {
     const cfg = nemotronConfig();
@@ -459,28 +565,43 @@ export async function askNemotron(question) {
     if (typeof fetch !== 'function') {
         throw new Error('This Node.js version has no fetch(). Deploy on Node 18+.');
     }
-    try {
-        const answer = await requestChat(cfg, question, 'NVIDIA Nemotron API');
-        if (!answer) throw new Error('NVIDIA Nemotron returned an empty answer.');
-        return answer;
-    } catch (error) {
-        if (error.statusCode === 401 || error.statusCode === 403) {
-            const friendly = new Error(
-                `The NVIDIA Nemotron API rejected the key (sent: ${maskKey(cfg.apiKey)}). ` +
-                'Check NVIDIA_API_KEY in Railway → Variables — it must start with "nvapi-" and be pasted in full.',
-            );
-            friendly.statusCode = error.statusCode;
-            throw friendly;
+    if (nemotronModelCache) cfg.model = nemotronModelCache;
+
+    let modelRecovered = false;
+    for (;;) {
+        try {
+            return await requestChat(cfg, question, 'NVIDIA Nemotron API');
+        } catch (error) {
+            if (error.statusCode === 401 || error.statusCode === 403) {
+                const friendly = new Error(
+                    `The NVIDIA Nemotron API rejected the key (sent: ${maskKey(cfg.apiKey)}). ` +
+                    'Check NVIDIA_API_KEY in Railway → Variables — it must start with "nvapi-" and be pasted in full.',
+                );
+                friendly.statusCode = error.statusCode;
+                throw friendly;
+            }
+            if (error.statusCode === 404 && !modelRecovered) {
+                modelRecovered = true;
+                const best = await discoverNemotronModel(cfg);
+                if (best && best !== cfg.model) {
+                    nemotronModelCache = best;
+                    logger.warn(
+                        `NVIDIA Nemotron refused model "${cfg.model}" (404). Switching to "${best}" (discovered from the API). ` +
+                        'Set NVIDIA_MODEL in Railway → Variables to pin it permanently.',
+                    );
+                    cfg.model = best;
+                    continue;
+                }
+                const friendly = new Error(
+                    `NVIDIA Nemotron refused model "${cfg.model}" (404). ` +
+                    'Check https://build.nvidia.com/explore for current model ids ' +
+                    '(e.g. nvidia/nemotron-3.5-lightning-30b-a3b) and set NVIDIA_MODEL in Railway → Variables, then restart.',
+                );
+                friendly.statusCode = 404;
+                throw friendly;
+            }
+            throw error;
         }
-        if (error.statusCode === 404) {
-            const friendly = new Error(
-                `NVIDIA Nemotron refused model "${cfg.model}" (404). ` +
-                'Check https://build.nvidia.com/explore for current model ids and set NVIDIA_MODEL in Railway → Variables, then restart.',
-            );
-            friendly.statusCode = 404;
-            throw friendly;
-        }
-        throw error;
     }
 }
 
@@ -500,9 +621,7 @@ export async function askDeepSeek(question) {
         throw new Error('This Node.js version has no fetch(). Deploy on Node 18+.');
     }
     try {
-        const answer = await requestChat(cfg, question, 'DeepSeek API');
-        if (!answer) throw new Error('DeepSeek returned an empty answer.');
-        return answer;
+        return await requestChat(cfg, question, 'DeepSeek API');
     } catch (error) {
         if (error.statusCode === 401 || error.statusCode === 403) {
             const friendly = new Error(
