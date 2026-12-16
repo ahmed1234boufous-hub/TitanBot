@@ -1,7 +1,9 @@
 // ask.js — /ask <question>: detailed AI answers. Provider chain: ChatGPT
-// browser mode (optional) → Gemini → NVIDIA Nemotron → DeepSeek — the two
-// backups only answer when Gemini is unavailable. Keys come from Railway
-// Variables (GEMINI_API_KEY, NVIDIA_API_KEY, DEEPSEEK_API_KEY). Answers are
+// browser mode (optional) → Gemini → Kimi K3.1 Pro → Nemotron 3 Ultra →
+// Qwen → Nemotron 3.5 Lightning → DeepSeek — the backups only answer when
+// Gemini is unavailable. Keys come from Railway Variables (GEMINI_API_KEY;
+// NVIDIA_API_KEY covers the Kimi/Nemotron/Qwen NIM backups, with optional
+// KIMI_API_KEY and QWEN_API_KEY overrides; DEEPSEEK_API_KEY). Answers are
 // grounded in Al-Maktaba Al-Shamela (shamela.ws) passages when available,
 // paginated with buttons, and end with a Sources & Citations page.
 // You can also just @mention the bot or reply to one of its messages.
@@ -19,7 +21,7 @@ export default {
 
     data: new SlashCommandBuilder()
         .setName('ask')
-        .setDescription('Ask the AI a detailed question (ChatGPT/Gemini/Nemotron/DeepSeek + Shamela)')
+        .setDescription('Ask the AI a detailed question (ChatGPT/Gemini/Kimi/Nemotron/Qwen/DeepSeek + Shamela)')
         .setDMPermission(false)
         .addStringOption((option) =>
             option
