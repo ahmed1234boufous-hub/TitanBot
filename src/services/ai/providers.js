@@ -44,6 +44,9 @@ const QWEN_TOP_P = 1;
 const QWEN_DEFAULT_TIMEOUT_MS = 120000;
 const DEEPSEEK_BASE_URL = 'https://api.deepseek.com/v1';
 const DEEPSEEK_DEFAULT_MODEL = 'deepseek-chat';
+// "draw me a picture" prompts are answered by Gemini's image model
+// (override with GEMINI_IMAGE_MODEL; AI_IMAGE_GEN=false turns the feature off).
+const GEMINI_IMAGE_DEFAULT_MODEL = 'gemini-2.5-flash-image';
 
 // ---------------------------------------------------------------- prompts
 
@@ -737,6 +740,54 @@ export async function askGeminiVision(question, attachments, opts = {}) {
     }
 }
 
+/**
+ * "draw ..." answers: generate an image with Gemini's image model and
+ * return { text, images: [{ buffer, mimeType }] }. Throws on failure —
+ * the caller falls back to the normal text answer (same key, same
+ * 429/auto-heal spirit but simpler: image gen is a best-effort bonus).
+ */
+export async function askGeminiImage(question, opts = {}) {
+    const cfg = aiConfig();
+    if (!cfg.apiKey) throw new Error('Missing GEMINI_API_KEY.');
+    const model = String(process.env.GEMINI_IMAGE_MODEL || GEMINI_IMAGE_DEFAULT_MODEL).trim() || GEMINI_IMAGE_DEFAULT_MODEL;
+    const { controller, cleanup } = linkedController(Math.max(cfg.timeoutMs, 120000), opts.signal);
+    try {
+        const body = {
+            contents: [{ role: 'user', parts: [{ text: String(question || '') }] }],
+            generationConfig: { responseModalities: ['TEXT', 'IMAGE'] },
+        };
+        const response = await fetch(`${GEMINI_NATIVE_BASE}/models/${encodeURIComponent(model)}:generateContent`, {
+            method: 'POST',
+            signal: controller.signal,
+            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': cfg.apiKey },
+            body: JSON.stringify(body),
+        });
+        if (!response.ok) throw await errorFromResponse(response, 'Gemini image');
+        const data = await response.json();
+        const parts = data?.candidates?.[0]?.content?.parts || [];
+        const images = [];
+        let text = '';
+        for (const part of parts) {
+            const inline = part?.inlineData || part?.inline_data;
+            if (inline?.data) {
+                images.push({
+                    buffer: Buffer.from(String(inline.data), 'base64'),
+                    mimeType: String(inline.mimeType || inline.mime_type || 'image/png'),
+                });
+            } else if (typeof part?.text === 'string' && part.text) {
+                text += part.text;
+            }
+        }
+        if (!images.length) {
+            const hint = stripThinking(text) ? ' — the model replied with text only.' : '';
+            throw new Error(`Gemini image returned no image${hint}`);
+        }
+        return { text: stripThinking(text), images };
+    } finally {
+        cleanup();
+    }
+}
+
 async function askNimProvider(question, baseCfg, opts, meta) {
     const { label, preferPattern, cacheName, modelEnv, keyEnv, keyHint, friendlyKey } = meta;
     let cfg = applyCallOptions(baseCfg, opts);
@@ -975,6 +1026,7 @@ export default {
     isAIEnabled,
     askAI,
     askGeminiVision,
+    askGeminiImage,
     askKimi,
     askNemotronUltra,
     askQwen,

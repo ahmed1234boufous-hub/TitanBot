@@ -1,15 +1,14 @@
-// ask.js — /ask <question>: detailed AI answers. Provider chain: ChatGPT
-// browser mode (optional) → Gemini → Kimi K3.1 Pro → Nemotron 3 Ultra →
-// Qwen → Nemotron 3.5 Lightning → DeepSeek — the backups only answer when
-// Gemini is unavailable. Keys come from Railway Variables (GEMINI_API_KEY;
-// NVIDIA_API_KEY covers the Kimi/Nemotron/Qwen NIM backups, with optional
-// KIMI_API_KEY and QWEN_API_KEY overrides; DEEPSEEK_API_KEY). Answers are
-// grounded in Al-Maktaba Al-Shamela (shamela.ws) passages when available,
-// paginated with buttons, and end with a Sources & Citations page.
+// ask.js — /ask <question>: detailed AI answers through the hedged-race
+// engine (ChatGPT browser mode optional → Gemini → Kimi → Nemotron Ultra →
+// Qwen → Nemotron Lightning → DeepSeek). Attach an image with the optional
+// `image` option and Gemini vision will look at it; "draw …" prompts get a
+// generated picture instead. Answers are grounded in Al-Maktaba Al-Shamela
+// (shamela.ws) passages when available, paginated with buttons inside the
+// Components V2 card, and end with a Sources & Citations page.
 // You can also just @mention the bot or reply to one of its messages.
 import { SlashCommandBuilder } from 'discord.js';
 import { InteractionHelper } from '../../utils/interactionHelper.js';
-import { isAIEnabled, aiSetupLines, sendAIAnswer } from '../../services/aiService.js';
+import { isAIEnabled, aiSetupLines, sendAIAnswer, collectAttachment } from '../../services/aiService.js';
 import { successEmbed } from '../../utils/embeds.js';
 import { logger } from '../../utils/logger.js';
 import { replyUserError, ErrorTypes } from '../../utils/errorHandler.js';
@@ -21,7 +20,7 @@ export default {
 
     data: new SlashCommandBuilder()
         .setName('ask')
-        .setDescription('Ask the AI a detailed question (ChatGPT/Gemini/Kimi/Nemotron/Qwen/DeepSeek + Shamela)')
+        .setDescription('Ask the AI a detailed question (Gemini/Kimi/Nemotron/Qwen + Shamela, images welcome)')
         .setDMPermission(false)
         .addStringOption((option) =>
             option
@@ -29,6 +28,12 @@ export default {
                 .setDescription('What do you want to ask the AI? (also works via @mention)')
                 .setRequired(true)
                 .setMaxLength(MAX_QUESTION_LENGTH),
+        )
+        .addAttachmentOption((option) =>
+            option
+                .setName('image')
+                .setDescription('Optional image/video the AI can look at (Gemini vision)')
+                .setRequired(false),
         ),
 
     async execute(interaction, config, client) {
@@ -50,7 +55,9 @@ export default {
                 });
             }
 
-            await sendAIAnswer(interaction, question);
+            const attachment = interaction.options.getAttachment('image');
+            const attachments = attachment ? [await collectAttachment(attachment)].filter(Boolean) : [];
+            await sendAIAnswer(interaction, question, { attachments });
         } catch (error) {
             logger.error('ask command failed:', error);
             await replyUserError(interaction, {
