@@ -240,7 +240,10 @@ export function renderTemplate(settings, vars) {
     });
     footer = collapseSeparators(footer);
 
-    const template = String(layout.template || '{content}\n\n{notice}{footer}');
+    let template = String(layout.template || '') || '{content}\n\n{notice}{footer}';
+    // A template without {content} would silently swallow the whole answer —
+    // put the answer back in front of whatever custom layout was saved.
+    if (!template.includes('{content}')) template = `{content}\n\n${template}`;
     const content = String(vars.content || '');
     let out = template.split('{content}').join(content);
     out = applyTokens(out, {
@@ -251,7 +254,13 @@ export function renderTemplate(settings, vars) {
         disclaimer: branding.disclaimer || '',
         question: String(vars.question || '').slice(0, QUESTION_HEADER_MAX),
     });
-    return collapseSeparators(out).slice(0, 3900) || '\u200B';
+    // Tidy whitespace WITHOUT touching the answer text: collapseSeparators
+    // is for the footer only (it would corrupt content like "f()").
+    const tidied = String(out)
+        .replace(/[ \t]+\n/g, '\n')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+    return tidied.slice(0, 3900) || '\u200B';
 }
 
 // ---------------------------------------------------------------- payloads
@@ -259,6 +268,19 @@ export function renderTemplate(settings, vars) {
 function baseContainer(settings, colorKey) {
     const layout = settings?.layout || {};
     return v2Container(normalizeColorInt(layout[colorKey] || layout.accentColor || '#F1C40F', 0xF1C40F));
+}
+
+/**
+ * Last-resort minimal answer card (no template, no buttons, no gallery).
+ * Used when the full answer card cannot be painted for ANY reason, so a
+ * working AI answer is never lost to a broken card configuration.
+ */
+export function buildPlainAnswerPayload(text, notice = '') {
+    let body = String(text || '').trim() || '\u200B';
+    if (notice) body = `${body}\n\n-# ℹ️ ${String(notice).slice(0, 180)}`;
+    const container = v2Container(0xF1C40F);
+    container.addTextDisplayComponents(v2Text(body, 3900));
+    return { components: [container], flags: V2_FLAG };
 }
 
 /** The rotating waiting phrase (replaces the old "🤔 Thinking…" embed). */
@@ -276,13 +298,19 @@ export function buildStreamingPayload(settings, visibleText) {
     return { components: [container], flags: V2_FLAG };
 }
 
+function isHttpUrl(url) {
+    return /^https?:\/\/\S+$/i.test(String(url || '').trim());
+}
+
 function buildCustomButtons(settings, { hasSources }) {
     const rows = [];
     for (const button of settings?.buttons || []) {
         if (button?.enabled === false) continue;
         const style = BUTTON_STYLE_MAP[button.style] ?? ButtonStyle.Secondary;
         if (button.action === 'link') {
-            if (!button.url) continue;
+            // Discord rejects any URL that is not absolute http(s) — and the
+            // API error would fail the WHOLE card. Skip unsafe links.
+            if (!isHttpUrl(button.url)) continue;
             rows.push({ link: true, label: button.label, emoji: button.emoji || null, style, url: button.url });
         } else if (button.action === 'delete') {
             rows.push({ customId: 'ai_delete', label: button.label, emoji: button.emoji || null, style: style === ButtonStyle.Link ? ButtonStyle.Danger : style });
@@ -307,28 +335,39 @@ function addActionRows(container, settings, { totalPages, pageIndex, hasSources,
     let row = [];
     const flush = () => {
         if (!row.length) return;
-        const actionRow = new ActionRowBuilder();
-        for (const builder of row) actionRow.addComponents(builder);
-        container.addActionRowComponents(actionRow);
+        try {
+            const actionRow = new ActionRowBuilder();
+            for (const builder of row) actionRow.addComponents(builder);
+            container.addActionRowComponents(actionRow);
+        } catch {
+            // a broken row must never kill the whole card — drop it
+        }
         row = [];
     };
 
     for (const spec of specs) {
-        row.push(makeButton(spec));
+        const built = makeButton(spec);
+        if (!built) continue;
+        row.push(built);
         if (row.length >= 5) flush();
     }
     flush();
 }
 
 function makeButton(spec) {
-    const builder = new ButtonBuilder();
-    if (spec.link) builder.setURL(spec.url);
-    else builder.setCustomId(spec.customId);
-    if (spec.label) builder.setLabel(spec.label);
-    builder.setStyle(spec.style);
-    if (spec.emoji) builder.setEmoji(spec.emoji);
-    if (spec.disabled) builder.setDisabled(true);
-    return builder;
+    try {
+        const builder = new ButtonBuilder();
+        if (spec.link) builder.setURL(spec.url);
+        else builder.setCustomId(spec.customId);
+        if (spec.label) builder.setLabel(spec.label);
+        builder.setStyle(spec.style);
+        if (spec.emoji) builder.setEmoji(spec.emoji);
+        if (spec.disabled) builder.setDisabled(true);
+        return builder;
+    } catch {
+        // A broken button (bad emoji/URL) is dropped — never fatal for the card.
+        return null;
+    }
 }
 
 /**
@@ -398,6 +437,7 @@ export default {
     buildWaitingPayload,
     buildStreamingPayload,
     buildAnswerPayload,
+    buildPlainAnswerPayload,
     buildErrorPayload,
     AI_PAGE_LIMIT,
 };

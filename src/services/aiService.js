@@ -25,11 +25,12 @@
 
 import { EmbedBuilder, ButtonStyle } from 'discord.js';
 import { logger } from '../utils/logger.js';
-import { getAISettings } from './ai/settings.js';
+import { getAISettings, getAISettingsSync } from './ai/settings.js';
 import { answerQuestion } from './ai/core.js';
-import { askGeminiImage } from './ai/providers.js';
+import { isAIEnabled, askGeminiImage } from './ai/providers.js';
 import {
     buildAnswerPayload,
+    buildPlainAnswerPayload,
     buildErrorPayload,
     buildWaitingPayload,
     splitAnswerAndCitations,
@@ -213,6 +214,142 @@ async function tryDrawImage(question) {
 }
 
 // ---------------------------------------------------------------- flows
+// Every paint below falls back from the full template card → a minimal CV2
+// card → plain text. A card build can throw (e.g. a dashboard-saved link
+// button with a non-http URL) and a paint can be rejected by the API —
+// neither may ever silence a working AI answer.
+
+function firstPageText(state) {
+    const pages = Array.isArray(state?.pages) ? state.pages : [];
+    if (!pages.length) return '';
+    const index = Math.min(Math.max(Number(state?.pageIndex) || 0, 0), pages.length - 1);
+    return String(pages[index]?.text || '').trim();
+}
+
+function plainAnswerContent(state) {
+    return (firstPageText(state) || 'The AI answered, but the answer card could not be rendered.').slice(0, 1900);
+}
+
+async function paintAnswerOnInteraction(interaction, settings, state) {
+    try {
+        const sent = await interaction.editReply({
+            ...buildAnswerPayload(settings, state),
+            content: '',
+            embeds: [],
+        });
+        if (sent) return sent;
+    } catch (error) {
+        logger.warn(`[ai] answer card paint failed — falling back (${error?.message || error})`);
+    }
+    try {
+        const sent = await interaction.editReply({
+            ...buildPlainAnswerPayload(firstPageText(state), state.notice || ''),
+            content: '',
+            embeds: [],
+        });
+        if (sent) return sent;
+    } catch (error) {
+        logger.warn(`[ai] minimal card paint failed — falling back to plain text (${error?.message || error})`);
+    }
+    try {
+        return await interaction.editReply({ content: plainAnswerContent(state), components: [], embeds: [] });
+    } catch (error) {
+        logger.warn(`[ai] plain text paint failed: ${error?.message || error}`);
+        return null;
+    }
+}
+
+async function paintAnswerOnMessage(waiting, channel, settings, state) {
+    try {
+        const sent = await waiting.edit(buildAnswerPayload(settings, state));
+        if (sent) return sent;
+    } catch (error) {
+        logger.warn(`[ai] answer card paint failed — falling back (${error?.message || error})`);
+    }
+    try {
+        const sent = await waiting.edit(buildPlainAnswerPayload(firstPageText(state), state.notice || ''));
+        if (sent) return sent;
+    } catch (error) {
+        logger.warn(`[ai] minimal card paint failed — falling back to plain text (${error?.message || error})`);
+    }
+    try {
+        return await channel?.send?.({
+            content: plainAnswerContent(state),
+            allowedMentions: { repliedUser: false },
+        });
+    } catch (error) {
+        logger.warn(`[ai] plain text paint failed: ${error?.message || error}`);
+        return null;
+    }
+}
+
+async function paintErrorOnInteraction(interaction, settings, detail) {
+    try {
+        return await interaction.editReply({
+            ...buildErrorPayload(settings, detail),
+            content: '',
+            embeds: [],
+        });
+    } catch (error) {
+        logger.warn(`[ai] error card paint failed — falling back to plain text (${error?.message || error})`);
+    }
+    try {
+        const text = `⚠️ AI request failed\n\n${String(detail || 'Every provider failed — please try again in a moment.').slice(0, 1700)}`;
+        return await interaction.editReply({ content: text, components: [], embeds: [] });
+    } catch {
+        return null;
+    }
+}
+
+async function paintErrorOnMessage(waiting, settings, detail) {
+    try {
+        return await waiting.edit(buildErrorPayload(settings, detail));
+    } catch (error) {
+        logger.warn(`[ai] error card paint failed — falling back to plain text (${error?.message || error})`);
+    }
+    try {
+        const text = `⚠️ AI request failed\n\n${String(detail || 'Every provider failed — please try again in a moment.').slice(0, 1700)}`;
+        return await waiting.edit({ content: text, components: [] });
+    } catch {
+        return null;
+    }
+}
+
+async function paintWaitingOnInteraction(interaction, settings, phrase) {
+    try {
+        return await interaction.editReply({
+            ...buildWaitingPayload(settings, phrase),
+            content: '',
+            embeds: [],
+        });
+    } catch (error) {
+        logger.warn(`[ai] waiting card paint failed — using plain text (${error?.message || error})`);
+        return interaction.editReply({ content: `*${String(phrase || '…').slice(0, 290)}*`, components: [], embeds: [] }).catch(() => null);
+    }
+}
+
+async function paintWaitingOnMessage(message, settings, phrase) {
+    try {
+        return await message.reply({
+            ...buildWaitingPayload(settings, phrase),
+            allowedMentions: { repliedUser: false },
+        });
+    } catch (error) {
+        logger.warn(`[ai] waiting card paint failed — using plain text (${error?.message || error})`);
+        return message.reply({
+            content: `*${String(phrase || '…').slice(0, 290)}*`,
+            allowedMentions: { repliedUser: false },
+        }).catch(() => null);
+    }
+}
+
+/** Settings must never hang an answer: a slow DB resolves to defaults. */
+async function getSettingsFast() {
+    return Promise.race([
+        getAISettings(),
+        new Promise((resolve) => setTimeout(() => resolve(getAISettingsSync()), 4000)),
+    ]);
+}
 
 /**
  * Slash-interaction flow (/ask): the deferred reply is edited from the
@@ -226,27 +363,30 @@ export async function sendAIAnswer(interaction, question, options = {}) {
         }).catch(() => {});
     }
 
-    const settings = await getAISettings();
+    const settings = await getSettingsFast();
     const attachments = Array.isArray(options.attachments) ? options.attachments.filter(Boolean) : [];
     const askerId = interaction.user?.id;
 
     // Paint the first waiting phrase right away (it also converts the
     // deferred reply into the CV2 card the rest of the flow edits).
     const phrases = settings.phrases?.length ? settings.phrases : ['…'];
-    await interaction.editReply({
-        ...buildWaitingPayload(settings, phrases[0]),
-        content: '',
-        embeds: [],
-    }).catch(() => {});
+    await paintWaitingOnInteraction(interaction, settings, phrases[0]);
 
     if (!attachments.length && imageGenEnabled() && isDrawIntent(question)) {
         const drawn = await tryDrawImage(question);
         if (drawn) {
-            const payload = buildImageCardPayload(settings, question, drawn);
+            let payload = null;
+            try {
+                payload = buildImageCardPayload(settings, question, drawn);
+            } catch (error) {
+                logger.debug(`[ai] image card skipped (${error?.message || error})`);
+            }
             if (payload) {
                 const sent = await interaction.editReply({ ...payload, content: '', embeds: [] }).catch(() => null);
-                if (sent) registerImageState(sent.id, question, drawn, askerId);
-                return;
+                if (sent) {
+                    registerImageState(sent.id, question, drawn, askerId);
+                    return;
+                }
             }
         }
     }
@@ -267,7 +407,8 @@ export async function sendAIAnswer(interaction, question, options = {}) {
         });
     } catch (error) {
         logger.error('AI request failed:', error?.message || error);
-        return interaction.editReply(buildErrorPayload(settings, error?.message || error)).catch(() => {});
+        await paintErrorOnInteraction(interaction, settings, error?.message || error);
+        return;
     }
 
     const { answer, citationLines } = splitAnswerAndCitations(pkg.raw);
@@ -280,11 +421,7 @@ export async function sendAIAnswer(interaction, question, options = {}) {
         attachmentUrl: attachments[0]?.url || null,
         askerId,
     };
-    const sent = await interaction.editReply({
-        ...buildAnswerPayload(settings, state),
-        content: '',
-        embeds: [],
-    }).catch(() => null);
+    const sent = await paintAnswerOnInteraction(interaction, settings, state);
     if (sent) registerAIAnswer(sent.id, state);
 }
 
@@ -303,26 +440,30 @@ export async function sendAIAnswerToMessage(message, question) {
         return;
     }
 
-    const settings = await getAISettings();
+    const settings = await getSettingsFast();
     await message.channel?.sendTyping?.().catch(() => {});
     const attachments = await collectMedia(message);
     const askerId = message.author?.id;
 
     const phrases = settings.phrases?.length ? settings.phrases : ['…'];
-    const waiting = await message.reply({
-        ...buildWaitingPayload(settings, phrases[0]),
-        allowedMentions: { repliedUser: false },
-    }).catch(() => null);
+    const waiting = await paintWaitingOnMessage(message, settings, phrases[0]);
     if (!waiting) return;
 
     if (!attachments.length && imageGenEnabled() && isDrawIntent(question)) {
         const drawn = await tryDrawImage(question);
         if (drawn) {
-            const payload = buildImageCardPayload(settings, question, drawn);
+            let payload = null;
+            try {
+                payload = buildImageCardPayload(settings, question, drawn);
+            } catch (error) {
+                logger.debug(`[ai] image card skipped (${error?.message || error})`);
+            }
             if (payload) {
                 const sent = await waiting.edit(payload).catch(() => null);
-                if (sent) registerImageState(sent.id, question, drawn, askerId);
-                return;
+                if (sent) {
+                    registerImageState(sent.id, question, drawn, askerId);
+                    return;
+                }
             }
         }
     }
@@ -343,7 +484,7 @@ export async function sendAIAnswerToMessage(message, question) {
         });
     } catch (error) {
         logger.error('AI request failed:', error?.message || error);
-        await waiting.edit(buildErrorPayload(settings, error?.message || error)).catch(() => {});
+        await paintErrorOnMessage(waiting, settings, error?.message || error);
         return;
     }
 
@@ -357,7 +498,7 @@ export async function sendAIAnswerToMessage(message, question) {
         attachmentUrl: attachments[0]?.url || null,
         askerId,
     };
-    const sent = await waiting.edit(buildAnswerPayload(settings, state)).catch(() => null);
+    const sent = await paintAnswerOnMessage(waiting, message.channel, settings, state);
     if (sent) registerAIAnswer(sent.id, state);
 }
 
