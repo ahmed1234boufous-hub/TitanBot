@@ -47,6 +47,12 @@ const DEEPSEEK_DEFAULT_MODEL = 'deepseek-chat';
 // "draw me a picture" prompts are answered by Gemini's image model
 // (override with GEMINI_IMAGE_MODEL; AI_IMAGE_GEN=false turns the feature off).
 const GEMINI_IMAGE_DEFAULT_MODEL = 'gemini-2.5-flash-image';
+// Kimi keys come in two shapes: NVIDIA NIM keys ("nvapi-…") go to NIM, while
+// Moonshot platform keys ("sk-…", platform.moonshot.ai) must go to Moonshot's
+// OpenAI-compatible API — a Moonshot key sent to NIM (or vice versa) is a
+// guaranteed 401. The key prefix decides the host automatically.
+const MOONSHOT_BASE_URL = 'https://api.moonshot.ai/v1';
+const MOONSHOT_DEFAULT_MODEL = 'kimi-latest';
 
 // ---------------------------------------------------------------- prompts
 
@@ -273,16 +279,28 @@ function nemotronConfig() {
     };
 }
 
+function kimiBaseUrl() {
+    const envBase = String(process.env.KIMI_BASE_URL || '').trim().replace(/\/+$/, '');
+    if (envBase) return envBase;
+    return kimiKey().startsWith('sk-') ? MOONSHOT_BASE_URL : NEMOTRON_BASE_URL;
+}
+
 function kimiConfig() {
-    const seed = Number(process.env.KIMI_SEED ?? 0);
+    const baseUrl = kimiBaseUrl();
+    // Moonshot's OpenAI-compatible API rejects NIM's thinking extras
+    // (seed / reasoning_effort) — only send those to NVIDIA NIM.
+    const isMoonshot = baseUrl === MOONSHOT_BASE_URL;
     const extraBody = {};
-    if (Number.isFinite(seed)) extraBody.seed = seed;
-    extraBody.reasoning_effort = String(process.env.KIMI_REASONING_EFFORT || 'low').trim() || 'low';
+    if (!isMoonshot) {
+        const seed = Number(process.env.KIMI_SEED ?? 0);
+        if (Number.isFinite(seed)) extraBody.seed = seed;
+        extraBody.reasoning_effort = String(process.env.KIMI_REASONING_EFFORT || 'low').trim() || 'low';
+    }
     return {
         apiKey: kimiKey(),
         provider: 'kimi',
-        baseUrl: String(process.env.KIMI_BASE_URL || NEMOTRON_BASE_URL).replace(/\/+$/, ''),
-        model: pickModel('kimi', process.env.KIMI_MODEL, KIMI_DEFAULT_MODEL),
+        baseUrl,
+        model: pickModel('kimi', process.env.KIMI_MODEL, isMoonshot ? MOONSHOT_DEFAULT_MODEL : KIMI_DEFAULT_MODEL),
         systemPrompt: backupSystemPrompt('KIMI_SYSTEM_PROMPT'),
         maxTokens: Number(process.env.KIMI_MAX_TOKENS || KIMI_DEFAULT_MAX_TOKENS),
         timeoutMs: pickTimeout('kimi', process.env.KIMI_TIMEOUT_MS, KIMI_DEFAULT_TIMEOUT_MS),
@@ -589,7 +607,7 @@ async function discoverNimModel(cfg, preferPattern) {
         const list = Array.isArray(body) ? body : body?.data;
         if (!Array.isArray(list)) return null;
         const ids = list.map((m) => m?.id).filter(Boolean);
-        let pool = ids.filter((id) => preferPattern.test(id));
+        let pool = ids.filter((id) => preferPattern.test(id) && !NON_CHAT_MODEL.test(id));
         if (!pool.length && /nemotron/i.test(preferPattern.source)) {
             pool = ids.filter((id) => /^nvidia\//i.test(id));
         }
@@ -650,6 +668,20 @@ export async function askAI(question, opts = {}) {
                     `The Gemini API refused model "${cfg.model}" and no usable model was discovered. Set AI_MODEL to a current model name, then restart.`,
                 );
                 friendly.statusCode = 404;
+                throw friendly;
+            }
+            if (error.statusCode === 400 && /api key/i.test(error.detail || '')) {
+                const friendly = new Error(
+                    `Gemini rejected the key (400: ${error.detail}). Check GEMINI_API_KEY in Railway → Variables — it must start with "AIza" — then restart.`,
+                );
+                friendly.statusCode = 400;
+                throw friendly;
+            }
+            if (error.statusCode === 429) {
+                const friendly = new Error(
+                    `Gemini is rate-limited (429). Free-tier quotas reset on their own — wait a few minutes, or add another free Gemini key. (${error.message})`,
+                );
+                friendly.statusCode = 429;
                 throw friendly;
             }
             throw error;
@@ -735,6 +767,13 @@ export async function askGeminiVision(question, attachments, opts = {}) {
                 friendly.statusCode = 404;
                 throw friendly;
             }
+            if (error.statusCode === 400 && /api key/i.test(error.detail || '')) {
+                const friendly = new Error(
+                    `Gemini rejected the key (400: ${error.detail}). Check GEMINI_API_KEY in Railway → Variables — it must start with "AIza" — then restart.`,
+                );
+                friendly.statusCode = 400;
+                throw friendly;
+            }
             throw error;
         }
     }
@@ -797,17 +836,40 @@ async function askNimProvider(question, baseCfg, opts, meta) {
     nimModelCaches[cacheName] ??= null;
     if (nimModelCaches[cacheName]) cfg.model = nimModelCaches[cacheName];
 
+    const MAX_429_RETRIES = Number(process.env.AI_429_RETRIES || 3);
+    let fourTwoNines = 0;
     let modelRecovered = false;
+    let minimalTried = false;
     for (;;) {
         try {
             return await askWithMode(cfg, question, label, opts);
         } catch (error) {
+            if (error.statusCode === 429 && fourTwoNines < MAX_429_RETRIES) {
+                fourTwoNines += 1;
+                const waitMs = error.retryAfterMs ?? 2000 * fourTwoNines;
+                logger.warn(`${label} rate limited (429); retry ${fourTwoNines}/${MAX_429_RETRIES} in ${waitMs}ms`);
+                await new Promise((resolve) => setTimeout(resolve, waitMs));
+                continue;
+            }
             if (error.statusCode === 401 || error.statusCode === 403) {
                 const friendly = new Error(
-                    `${friendlyKey || label} rejected the key (sent: ${maskKey(cfg.apiKey)}). Check ${keyEnv} in Railway → Variables, then restart.`,
+                    `${friendlyKey || label} rejected the key (sent: ${maskKey(cfg.apiKey)}). Check ${keyEnv} in Railway → Variables — NVIDIA NIM keys start with "nvapi-", Moonshot keys with "sk-" — then restart.`,
                 );
                 friendly.statusCode = error.statusCode;
                 throw friendly;
+            }
+            // Some OpenAI-compatible gateways reject NIM's thinking extras
+            // (seed / reasoning_effort / chat_template_kwargs) with a 400.
+            // Retry once with a minimal body before giving up on the provider.
+            const hasExtras = Boolean(
+                (cfg.extraBody && Object.keys(cfg.extraBody).length)
+                || Number.isFinite(cfg.temperature) || Number.isFinite(cfg.topP),
+            );
+            if (error.statusCode === 400 && !minimalTried && hasExtras) {
+                minimalTried = true;
+                logger.warn(`${label} rejected extra request fields (400); retrying once with a minimal body`);
+                cfg = { ...cfg, extraBody: undefined, temperature: undefined, topP: undefined };
+                continue;
             }
             if (error.statusCode === 404 && !modelRecovered) {
                 modelRecovered = true;
@@ -822,6 +884,13 @@ async function askNimProvider(question, baseCfg, opts, meta) {
                 friendly.statusCode = 404;
                 throw friendly;
             }
+            if (error.statusCode === 429) {
+                const friendly = new Error(
+                    `${friendlyKey || label} is rate-limited (429). Free tiers reset on their own — wait a few minutes and try again. (${error.message})`,
+                );
+                friendly.statusCode = 429;
+                throw friendly;
+            }
             throw error;
         }
     }
@@ -833,8 +902,8 @@ export function askKimi(question, opts = {}) {
         preferPattern: /kimi/i,
         cacheName: 'kimi',
         modelEnv: 'KIMI_MODEL',
-        keyEnv: 'NVIDIA_API_KEY (or KIMI_API_KEY)',
-        keyHint: 'Get a free key at https://build.nvidia.com (keys start with "nvapi-"), add it in Railway → Variables, then restart.',
+        keyEnv: 'KIMI_API_KEY',
+        keyHint: 'NVIDIA NIM keys ("nvapi-…", build.nvidia.com) and Moonshot keys ("sk-…", platform.moonshot.ai) both work — each is sent to its own API automatically. Add it in Railway → Variables, then restart.',
     });
 }
 
@@ -896,7 +965,12 @@ export async function askDeepSeek(question, opts = {}) {
 // ---------------------------------------------------------------- registry
 
 export function isAIEnabled() {
-    return Boolean(geminiKey() || nemotronKey() || deepseekKey() || chatGPTBrowserEnabled());
+    // Any single configured provider (incl. a Kimi-only or Qwen-only setup)
+    // is enough for the AI to answer.
+    return Boolean(
+        geminiKey() || nemotronKey() || kimiKey() || qwenKey()
+        || deepseekKey() || chatGPTBrowserEnabled(),
+    );
 }
 
 function hasProviderKey(id) {
