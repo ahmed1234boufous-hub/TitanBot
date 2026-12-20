@@ -159,6 +159,7 @@ export function buildDashboardMain(settings) {
         `**Importance:** base ${settings?.importance?.base} · high ≥ ${settings?.importance?.highThreshold} · low ≤ ${settings?.importance?.lowThreshold} · boosts: ${Object.keys(settings?.importance?.userBoosts || {}).length} user / ${Object.keys(settings?.importance?.roleBoosts || {}).length} role`,
         '',
         `**Stats:** ${core.calls} answers · ${core.cacheHits} cache hits · avg ${core.avgMs}ms · triage ${triage.calls} calls (failures ${triage.failures})`,
+        core.lastError ? `**Last answer error:** ${codeBlock(core.lastError)}` : '',
         triage.bySource && Object.keys(triage.bySource).length ? `-# triage sources: ${Object.entries(triage.bySource).map(([k, v]) => `${k}=${v}`).join(', ')}` : '',
     ].filter(Boolean).join('\n');
 

@@ -194,7 +194,11 @@ function sanitizeButton(button, index) {
         emoji: String(button?.emoji || '').slice(0, 16),
         style,
         action,
-        url: action === 'link' ? String(button?.url || '').slice(0, 300) : '',
+        // Discord rejects non-absolute link URLs with a 400 that would fail
+        // the WHOLE answer card — store only safe http(s) URLs.
+        url: action === 'link' && /^https?:\/\/\S+$/i.test(String(button?.url || '').trim())
+            ? String(button.url).trim().slice(0, 300)
+            : '',
         enabled: button?.enabled !== false,
     };
 }
@@ -211,8 +215,11 @@ export function sanitizeSettings(raw) {
         footerTemplate: String(s.branding?.footerTemplate ?? DEFAULT_SETTINGS.branding.footerTemplate).slice(0, 300),
     };
 
+    const templateRaw = String(s.layout?.template ?? DEFAULT_SETTINGS.layout.template).slice(0, 2000);
     s.layout = {
-        template: String(s.layout?.template ?? DEFAULT_SETTINGS.layout.template).slice(0, 2000) || DEFAULT_SETTINGS.layout.template,
+        // A saved template without {content} would hide every answer — keep
+        // such saves out of the store (render.js also guards at render time).
+        template: /\{content\}/i.test(templateRaw) ? templateRaw : DEFAULT_SETTINGS.layout.template,
         accentColor: String(s.layout?.accentColor ?? DEFAULT_SETTINGS.layout.accentColor).slice(0, 9),
         sourcesAccentColor: String(s.layout?.sourcesAccentColor ?? DEFAULT_SETTINGS.layout.sourcesAccentColor).slice(0, 9),
         errorAccentColor: String(s.layout?.errorAccentColor ?? DEFAULT_SETTINGS.layout.errorAccentColor).slice(0, 9),

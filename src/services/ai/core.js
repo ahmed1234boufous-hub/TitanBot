@@ -106,7 +106,7 @@ function shamelaContextBlock(search) {
         ].filter(Boolean).join('\n');
     });
     return [
-        `[Al-Maktaba Al-Shamela (shamela.ws) search results for "${search.query}"]`,
+        '[Al-Maktaba Al-Shamela (shamela.ws) search results for "' + String(search.query).replace(/["\\]/g, '') + '"]',
         'Use these real book passages as your primary sources when they relate to the question. Cite the book and page inline, and include the URLs in the citations block.',
         '---',
         entries.join('\n---\n'),
@@ -246,6 +246,11 @@ function hedgeRace({ order, prompt, opts, settings, painter }) {
                     signal: controller.signal,
                     onVisible: (visible) => {
                         if (settled) return;
+                        // An EMPTY visible buffer (a thinking model still inside
+                        // its reasoning block) must NOT win the race: it would
+                        // abort healthy providers and then die itself. Only
+                        // real visible text crowns a winner.
+                        if (winnerIndex === null && !String(visible ?? '').trim()) return;
                         if (winnerIndex === null) {
                             winnerIndex = myIndex;
                             coreStats.paintedRaces += 1;
