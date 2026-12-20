@@ -2,7 +2,7 @@
 //
 // Ports everything that made the old aiService.js reliable and adds:
 //   * provider SLOTS: company-level ids (gemini, kimi, nemotron-ultra, qwen,
-//     nemotron, deepseek, chatgpt) whose model id comes from
+//     nemotron, deepseek, muse, chatgpt) whose model id comes from
 //     dashboard settings > env var > built-in default — swapping a model
 //     inside a company is a one-field change and the 404 auto-heal still
 //     discovers working ids at runtime;
@@ -44,6 +44,14 @@ const QWEN_TOP_P = 1;
 const QWEN_DEFAULT_TIMEOUT_MS = 120000;
 const DEEPSEEK_BASE_URL = 'https://api.deepseek.com/v1';
 const DEEPSEEK_DEFAULT_MODEL = 'deepseek-chat';
+// Meta's Muse Ember — Meta's Model API is OpenAI-compatible
+// (POST {baseUrl}/chat/completions with a Bearer key). Its key lives ONLY in
+// MUSE_API_KEY / MUSE_EMBER_API_KEY and is never borrowed from
+// NVIDIA_API_KEY, so Meta's key stays fully separate from Nvidia's.
+// Hosting via OpenRouter instead? Set MUSE_BASE_URL=https://openrouter.ai/api/v1
+// and MUSE_MODEL=meta/muse-ember (keep-in-sync: settings.js MINOR_SLOT_ENV).
+const MUSE_DEFAULT_BASE_URL = 'https://api.meta.ai/v1';
+const MUSE_DEFAULT_MODEL = 'muse-ember-1.1';
 // "draw me a picture" prompts are answered by Gemini's image model
 // (override with GEMINI_IMAGE_MODEL; AI_IMAGE_GEN=false turns the feature off).
 const GEMINI_IMAGE_DEFAULT_MODEL = 'gemini-2.5-flash-image';
@@ -154,6 +162,13 @@ function qwenKey() {
 
 function deepseekKey() {
     return cleanKey(process.env.DEEPSEEK_API_KEY || '');
+}
+
+// Muse Ember's own key — MUSE_API_KEY with MUSE_EMBER_API_KEY as an alias.
+// Deliberately NO NVIDIA_API_KEY fallback here: DeepSeek and Muse Ember keep
+// their keys fully distinct from Nvidia's.
+function museKey() {
+    return cleanKey(process.env.MUSE_API_KEY || process.env.MUSE_EMBER_API_KEY || '');
 }
 
 function cleanModel(raw) {
@@ -353,6 +368,19 @@ function deepseekConfig() {
         maxTokens: Number(process.env.DEEPSEEK_MAX_TOKENS || process.env.AI_MAX_TOKENS || 2000),
         timeoutMs: pickTimeout('deepseek', process.env.DEEPSEEK_TIMEOUT_MS || process.env.AI_TIMEOUT_MS, 90000),
         maxTokensEnv: 'DEEPSEEK_MAX_TOKENS',
+    };
+}
+
+function museConfig() {
+    return {
+        apiKey: museKey(),
+        provider: 'muse',
+        baseUrl: String(process.env.MUSE_BASE_URL || MUSE_DEFAULT_BASE_URL).replace(/\/+$/, ''),
+        model: pickModel('muse', process.env.MUSE_MODEL, MUSE_DEFAULT_MODEL),
+        systemPrompt: backupSystemPrompt('MUSE_SYSTEM_PROMPT'),
+        maxTokens: Number(process.env.MUSE_MAX_TOKENS || process.env.AI_MAX_TOKENS || 2000),
+        timeoutMs: pickTimeout('muse', process.env.MUSE_TIMEOUT_MS || process.env.AI_TIMEOUT_MS, 90000),
+        maxTokensEnv: 'MUSE_MAX_TOKENS',
     };
 }
 
@@ -962,6 +990,33 @@ export async function askDeepSeek(question, opts = {}) {
     }
 }
 
+export async function askMuse(question, opts = {}) {
+    let cfg = applyCallOptions(museConfig(), opts);
+    if (!cfg.apiKey) {
+        throw new Error('Missing MUSE_API_KEY. Get a key at https://dev.meta.ai (Meta Model API), add it in Railway → Variables as MUSE_API_KEY (or MUSE_EMBER_API_KEY), then restart. Using OpenRouter instead? Also set MUSE_BASE_URL=https://openrouter.ai/api/v1 and MUSE_MODEL=meta/muse-ember.');
+    }
+    try {
+        return await askWithMode(cfg, question, 'Muse Ember', opts);
+    } catch (error) {
+        if (error.statusCode === 401 || error.statusCode === 403) {
+            const friendly = new Error(`The Muse Ember API rejected the key (sent: ${maskKey(cfg.apiKey)}). Check MUSE_API_KEY in Railway → Variables — a Meta key (dev.meta.ai) goes to api.meta.ai, an OpenRouter key needs MUSE_BASE_URL=https://openrouter.ai/api/v1 plus MUSE_MODEL=meta/muse-ember — then restart.`);
+            friendly.statusCode = error.statusCode;
+            throw friendly;
+        }
+        if (error.statusCode === 402) {
+            const friendly = new Error('The Muse Ember API says the account has no credit (402). Top up your Meta Model API / OpenRouter balance, or remove MUSE_API_KEY to skip this provider.');
+            friendly.statusCode = 402;
+            throw friendly;
+        }
+        if (error.statusCode === 404) {
+            const friendly = new Error(`The Muse Ember API refused model "${cfg.model}" (404). Set MUSE_MODEL in Railway → Variables (muse-ember-1.1 on Meta's API, meta/muse-ember on OpenRouter), then restart.`);
+            friendly.statusCode = 404;
+            throw friendly;
+        }
+        throw error;
+    }
+}
+
 // ---------------------------------------------------------------- registry
 
 export function isAIEnabled() {
@@ -969,7 +1024,7 @@ export function isAIEnabled() {
     // is enough for the AI to answer.
     return Boolean(
         geminiKey() || nemotronKey() || kimiKey() || qwenKey()
-        || deepseekKey() || chatGPTBrowserEnabled(),
+        || deepseekKey() || museKey() || chatGPTBrowserEnabled(),
     );
 }
 
@@ -982,6 +1037,7 @@ function hasProviderKey(id) {
         case 'nemotron': return Boolean(nemotronKey());
         case 'qwen': return Boolean(qwenKey());
         case 'deepseek': return Boolean(deepseekKey());
+        case 'muse': return Boolean(museKey());
         default: return false;
     }
 }
@@ -1026,6 +1082,7 @@ export function providerLabel(id, settings) {
         qwen: 'Qwen',
         nemotron: 'Nemotron',
         deepseek: 'DeepSeek',
+        muse: 'Muse Ember',
     };
     return fallbacks[id] || id;
 }
@@ -1078,6 +1135,9 @@ export async function askProviderById(id, prompt, opts = {}) {
         case 'deepseek':
             raw = await askDeepSeek(prompt, opts);
             break;
+        case 'muse':
+            raw = await askMuse(prompt, opts);
+            break;
         default:
             throw new Error(`Unknown provider slot "${id}".`);
     }
@@ -1106,6 +1166,7 @@ export default {
     askQwen,
     askNemotron,
     askDeepSeek,
+    askMuse,
     askProviderById,
     attemptProvider,
     isProviderUsable,

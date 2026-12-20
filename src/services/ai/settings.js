@@ -13,8 +13,11 @@
 //      redeploys when a PostgreSQL database is attached;
 //   3. API keys NEVER live here — they stay in environment variables
 //      (GEMINI_API_KEY, NVIDIA_API_KEY, KIMI_API_KEY, QWEN_API_KEY,
-//      DEEPSEEK_API_KEY, MINOR1..3_API_KEY) so they are never exposed by
-//      the dashboard.
+//      DEEPSEEK_API_KEY, MUSE_API_KEY / MUSE_EMBER_API_KEY, MINOR1..3_API_KEY)
+//      so they are never exposed by the dashboard. Every company keeps its
+//      OWN key: DeepSeek reads only DEEPSEEK_API_KEY and Meta's Muse Ember
+//      reads only MUSE_API_KEY / MUSE_EMBER_API_KEY — neither ever borrows
+//      NVIDIA_API_KEY.
 //
 // Model ids are deliberately NOT hard-attached to providers: every provider
 // slot takes its model from settings > env > built-in default, and the
@@ -25,12 +28,33 @@ import { logger } from '../../utils/logger.js';
 
 const DB_KEY = 'ai:settings:v2';
 
-export const PROVIDER_IDS = ['chatgpt', 'gemini', 'kimi', 'nemotron-ultra', 'qwen', 'nemotron', 'deepseek'];
+export const PROVIDER_IDS = ['chatgpt', 'gemini', 'kimi', 'nemotron-ultra', 'qwen', 'nemotron', 'deepseek', 'muse'];
 
+// Minor triage slots. Besides their own MINORn_API_KEY, slots 2 and 3 may
+// borrow their COMPANY's dedicated key when the slot key is empty —
+// DeepSeek Flash falls back to DEEPSEEK_API_KEY and Muse to MUSE_API_KEY /
+// MUSE_EMBER_API_KEY. These fallbacks NEVER touch NVIDIA_API_KEY, so every
+// company's key stays fully separate from Nvidia's.
+// fallbackDefaults: when a slot has no base URL/model of its own and the
+// effective key came from a company variable, use that company's default
+// host/model so ONE key variable is enough to switch the slot on.
+// (Keep the URLs/ids in sync with the DEEPSEEK_* / MUSE_* constants in
+// providers.js.)
 export const MINOR_SLOT_ENV = [
-    { label: 'MINOR1_LABEL', baseUrl: 'MINOR1_BASE_URL', apiKey: 'MINOR1_API_KEY', model: 'MINOR1_MODEL' },
-    { label: 'MINOR2_LABEL', baseUrl: 'MINOR2_BASE_URL', apiKey: 'MINOR2_API_KEY', model: 'MINOR2_MODEL' },
-    { label: 'MINOR3_LABEL', baseUrl: 'MINOR3_BASE_URL', apiKey: 'MINOR3_API_KEY', model: 'MINOR3_MODEL' },
+    { label: 'MINOR1_LABEL', baseUrl: 'MINOR1_BASE_URL', apiKey: 'MINOR1_API_KEY', model: 'MINOR1_MODEL', fallbackKeys: [], fallbackDefaults: {} },
+    {
+        label: 'MINOR2_LABEL', baseUrl: 'MINOR2_BASE_URL', apiKey: 'MINOR2_API_KEY', model: 'MINOR2_MODEL',
+        fallbackKeys: ['DEEPSEEK_API_KEY'],
+        fallbackDefaults: { DEEPSEEK_API_KEY: { baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' } },
+    },
+    {
+        label: 'MINOR3_LABEL', baseUrl: 'MINOR3_BASE_URL', apiKey: 'MINOR3_API_KEY', model: 'MINOR3_MODEL',
+        fallbackKeys: ['MUSE_API_KEY', 'MUSE_EMBER_API_KEY'],
+        fallbackDefaults: {
+            MUSE_API_KEY: { baseUrl: 'https://api.meta.ai/v1', model: 'muse-ember-1.1' },
+            MUSE_EMBER_API_KEY: { baseUrl: 'https://api.meta.ai/v1', model: 'muse-ember-1.1' },
+        },
+    },
 ];
 
 export const DEFAULT_SETTINGS = {
@@ -94,6 +118,7 @@ export const DEFAULT_SETTINGS = {
         qwen: { enabled: true, order: 4, label: 'Qwen', model: '', timeoutMs: 0, vision: false },
         nemotron: { enabled: true, order: 5, label: 'Nemotron', model: '', timeoutMs: 0, vision: false },
         deepseek: { enabled: true, order: 6, label: 'DeepSeek', model: '', timeoutMs: 0, vision: false },
+        muse: { enabled: true, order: 7, label: 'Muse Ember', model: '', timeoutMs: 0, vision: false },
     },
 
     // Routing + the three minor models that triage prompts, weigh the
@@ -103,9 +128,9 @@ export const DEFAULT_SETTINGS = {
         triageTimeoutMs: 3500,
         hedgeDelayMs: 2500,
         maxConcurrentAttempts: 3,
-        defaultOrder: ['gemini', 'kimi', 'nemotron-ultra', 'qwen', 'nemotron', 'deepseek'],
-        simpleOrder: ['gemini', 'qwen', 'nemotron', 'kimi', 'nemotron-ultra', 'deepseek'],
-        complexOrder: ['kimi', 'nemotron-ultra', 'gemini', 'qwen', 'nemotron', 'deepseek'],
+        defaultOrder: ['gemini', 'kimi', 'nemotron-ultra', 'qwen', 'nemotron', 'deepseek', 'muse'],
+        simpleOrder: ['gemini', 'qwen', 'nemotron', 'kimi', 'nemotron-ultra', 'deepseek', 'muse'],
+        complexOrder: ['kimi', 'nemotron-ultra', 'gemini', 'qwen', 'nemotron', 'deepseek', 'muse'],
         attachmentOrder: ['gemini'],
         webFirst: true,
         minorsAnswerAsLastResort: true,
@@ -251,7 +276,7 @@ export function sanitizeSettings(raw) {
         const rawProvider = s.providers?.[id] || {};
         providers[id] = {
             enabled: rawProvider.enabled !== false,
-            order: clampInt(rawProvider.order, 0, 6, def.order),
+            order: clampInt(rawProvider.order, 0, 7, def.order),
             label: String(rawProvider.label || def.label).slice(0, 40),
             model: String(rawProvider.model || '').trim().slice(0, 120),
             timeoutMs: clampInt(rawProvider.timeoutMs, 0, 600000, 0),
@@ -399,7 +424,12 @@ export function settingsPersistenceInfo() {
 
 /**
  * Effective config for a minor model slot: dashboard values on top of the
- * MINOR{n}_* env vars. The API key ALWAYS comes from the env var only.
+ * MINOR{n}_* env vars. The API key comes from the slot's own MINORn_API_KEY
+ * first; when that is empty the slot borrows its COMPANY's dedicated key
+ * (DEEPSEEK_API_KEY for the DeepSeek Flash slot, MUSE_API_KEY /
+ * MUSE_EMBER_API_KEY for the Muse slot) — never NVIDIA_API_KEY, so these
+ * keys stay fully separate from Nvidia's. With only the company key set,
+ * the slot also picks up that company's default host/model automatically.
  */
 export function effectiveMinorConfig(index, settings) {
     const slot = settings?.minorModels?.[index] || DEFAULT_SETTINGS.minorModels[index];
@@ -407,16 +437,29 @@ export function effectiveMinorConfig(index, settings) {
     const envBase = String(process.env[env.baseUrl] || '').trim().replace(/\/+$/, '');
     const envModel = String(process.env[env.model] || '').trim();
     const envLabel = String(process.env[env.label] || '').trim();
-    const baseUrl = slot.baseUrl || envBase;
-    const model = slot.model || envModel;
+    let keySource = env.apiKey;
+    let apiKey = String(process.env[env.apiKey] || '').trim();
+    if (!apiKey) {
+        for (const name of env.fallbackKeys || []) {
+            const candidate = String(process.env[name] || '').trim();
+            if (candidate) {
+                apiKey = candidate;
+                keySource = name;
+                break;
+            }
+        }
+    }
+    const companyDefault = (env.fallbackDefaults || {})[keySource] || null;
+    const baseUrl = slot.baseUrl || envBase || String(companyDefault?.baseUrl || '');
+    const model = slot.model || envModel || String(companyDefault?.model || '');
     return {
         id: `minor${index + 1}`,
         enabled: slot.enabled,
         label: envLabel || slot.label,
         baseUrl,
         model,
-        apiKey: String(process.env[env.apiKey] || '').trim(),
-        configured: Boolean(slot.enabled && baseUrl && model && String(process.env[env.apiKey] || '').trim()),
+        apiKey,
+        configured: Boolean(slot.enabled && baseUrl && model && apiKey),
     };
 }
 
