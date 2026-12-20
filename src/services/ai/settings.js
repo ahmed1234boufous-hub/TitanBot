@@ -24,7 +24,12 @@
 // 404 auto-heal can still discover a working id at runtime. Swapping a
 // company's model (e.g. a newer Kimi) is a one-field change.
 
+import dns from 'node:dns';
 import { logger } from '../../utils/logger.js';
+import { museEndpointForKey, MUSE_META_BASE_URL, MUSE_META_MODEL } from './museEndpoint.js';
+
+// Same IPv4-first DNS preference as providers.js (see the note there).
+try { dns.setDefaultResultOrder('ipv4first'); } catch { /* very old Node */ }
 
 const DB_KEY = 'ai:settings:v2';
 
@@ -50,9 +55,13 @@ export const MINOR_SLOT_ENV = [
     {
         label: 'MINOR3_LABEL', baseUrl: 'MINOR3_BASE_URL', apiKey: 'MINOR3_API_KEY', model: 'MINOR3_MODEL',
         fallbackKeys: ['MUSE_API_KEY', 'MUSE_EMBER_API_KEY'],
+        // Static shape kept for reference; effectiveMinorConfig resolves the
+        // Muse company default DYNAMICALLY from the key shape (OpenCode
+        // "oc_sk_…" → opencode.ai, "sk-or-…" → OpenRouter, else Meta), so
+        // the triage slot always calls the same gateway as the main provider.
         fallbackDefaults: {
-            MUSE_API_KEY: { baseUrl: 'https://api.meta.ai/v1', model: 'muse-ember-1.1' },
-            MUSE_EMBER_API_KEY: { baseUrl: 'https://api.meta.ai/v1', model: 'muse-ember-1.1' },
+            MUSE_API_KEY: { baseUrl: MUSE_META_BASE_URL, model: MUSE_META_MODEL },
+            MUSE_EMBER_API_KEY: { baseUrl: MUSE_META_BASE_URL, model: MUSE_META_MODEL },
         },
     },
 ];
@@ -449,7 +458,12 @@ export function effectiveMinorConfig(index, settings) {
             }
         }
     }
-    const companyDefault = (env.fallbackDefaults || {})[keySource] || null;
+    // The Muse slot resolves its company default from the KEY SHAPE so an
+    // OpenCode/OpenRouter key is sent to its own gateway, not to Meta.
+    const isMuseSlot = keySource === 'MUSE_API_KEY' || keySource === 'MUSE_EMBER_API_KEY';
+    const companyDefault = isMuseSlot
+        ? museEndpointForKey(apiKey)
+        : ((env.fallbackDefaults || {})[keySource] || null);
     const baseUrl = slot.baseUrl || envBase || String(companyDefault?.baseUrl || '');
     const model = slot.model || envModel || String(companyDefault?.model || '');
     return {

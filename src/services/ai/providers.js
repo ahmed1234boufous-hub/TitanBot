@@ -18,9 +18,17 @@
 // company label ("Kimi", "Gemini", "Nemotron"...) — never the exact model
 // id. Exact ids appear in server logs only.
 
+import dns from 'node:dns';
 import { logger } from '../../utils/logger.js';
 import { getAISettingsSync } from './settings.js';
 import { chatGPTBrowserEnabled, askChatGPT } from '../chatgptBrowserService.js';
+import { museEndpointForKey } from './museEndpoint.js';
+
+// Some hosts (Google, Moonshot, NVIDIA…) resolve to IPv6 addresses that some
+// container networks black-hole while their IPv4 works — the connect then
+// hangs until the timeout and the request dies as "This operation was
+// aborted". Preferring IPv4 DNS results avoids that whole class of hangs.
+try { dns.setDefaultResultOrder('ipv4first'); } catch { /* very old Node */ }
 
 const GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/openai';
 const GEMINI_NATIVE_BASE = 'https://generativelanguage.googleapis.com/v1beta';
@@ -44,14 +52,13 @@ const QWEN_TOP_P = 1;
 const QWEN_DEFAULT_TIMEOUT_MS = 120000;
 const DEEPSEEK_BASE_URL = 'https://api.deepseek.com/v1';
 const DEEPSEEK_DEFAULT_MODEL = 'deepseek-chat';
-// Meta's Muse Ember — Meta's Model API is OpenAI-compatible
-// (POST {baseUrl}/chat/completions with a Bearer key). Its key lives ONLY in
-// MUSE_API_KEY / MUSE_EMBER_API_KEY and is never borrowed from
-// NVIDIA_API_KEY, so Meta's key stays fully separate from Nvidia's.
-// Hosting via OpenRouter instead? Set MUSE_BASE_URL=https://openrouter.ai/api/v1
-// and MUSE_MODEL=meta/muse-ember (keep-in-sync: settings.js MINOR_SLOT_ENV).
-const MUSE_DEFAULT_BASE_URL = 'https://api.meta.ai/v1';
-const MUSE_DEFAULT_MODEL = 'muse-ember-1.1';
+// Meta's Muse Ember — served by several OpenAI-compatible gateways (Meta's
+// Model API, OpenCode Console, OpenRouter). The KEY SHAPE picks the host
+// automatically (museEndpoint.js): "oc_sk_…" → OpenCode Console,
+// "sk-or-…" → OpenRouter, anything else → api.meta.ai. Its key lives ONLY
+// in MUSE_API_KEY / MUSE_EMBER_API_KEY and is never borrowed from
+// NVIDIA_API_KEY, so Meta's key stays fully separate from Nvidia's. An
+// explicit MUSE_BASE_URL / MUSE_MODEL still overrides the auto-route.
 // "draw me a picture" prompts are answered by Gemini's image model
 // (override with GEMINI_IMAGE_MODEL; AI_IMAGE_GEN=false turns the feature off).
 const GEMINI_IMAGE_DEFAULT_MODEL = 'gemini-2.5-flash-image';
@@ -267,7 +274,7 @@ export function aiConfig() {
         model: pickModel('gemini', process.env.AI_MODEL, GEMINI_DEFAULT_MODEL),
         systemPrompt: process.env.AI_SYSTEM_PROMPT || baseSystemPrompt(),
         maxTokens: Number(process.env.AI_MAX_TOKENS || 2000),
-        timeoutMs: pickTimeout('gemini', process.env.AI_TIMEOUT_MS, 60000),
+        timeoutMs: pickTimeout('gemini', process.env.AI_TIMEOUT_MS, 120000),
     };
 }
 
@@ -372,11 +379,15 @@ function deepseekConfig() {
 }
 
 function museConfig() {
+    const envBase = process.env.MUSE_BASE_URL || '';
+    const envModel = process.env.MUSE_MODEL || '';
+    const routed = museEndpointForKey(museKey(), envBase, envModel);
     return {
         apiKey: museKey(),
         provider: 'muse',
-        baseUrl: String(process.env.MUSE_BASE_URL || MUSE_DEFAULT_BASE_URL).replace(/\/+$/, ''),
-        model: pickModel('muse', process.env.MUSE_MODEL, MUSE_DEFAULT_MODEL),
+        baseUrl: routed.baseUrl,
+        model: pickModel('muse', envModel, routed.model),
+        gateway: routed.gateway,
         systemPrompt: backupSystemPrompt('MUSE_SYSTEM_PROMPT'),
         maxTokens: Number(process.env.MUSE_MAX_TOKENS || process.env.AI_MAX_TOKENS || 2000),
         timeoutMs: pickTimeout('muse', process.env.MUSE_TIMEOUT_MS || process.env.AI_TIMEOUT_MS, 90000),
@@ -385,6 +396,69 @@ function museConfig() {
 }
 
 // ---------------------------------------------------------------- transport
+
+// Hang guards. A fixed total timeout kills two healthy cases: a provider
+// that needs longer to ACCEPT a request than to answer it, and a stream
+// that simply needs more time than AI_TIMEOUT_MS to finish a long answer.
+// The guard below instead aborts on (a) no response HEADERS within a short
+// cap and (b) a stream silent longer than its idle cap — and translates the
+// abort into a clear, phase-specific error instead of the naked
+// "This operation was aborted". An abort caused by the hedged race (the
+// external signal) is never translated: losers stay silent.
+const FIRST_BYTE_CAP_MS = 30000;   // no response headers at all → fail fast
+const STREAM_IDLE_CAP_MS = 75000;  // stream stopped sending data → abort
+
+function makeRequestGuard(externalSignal, label) {
+    const controller = new AbortController();
+    let phase = 'headers';
+    let phaseStartedAt = Date.now();
+    let timer = null;
+    let timeoutError = null;
+
+    const externallyAborted = () => Boolean(externalSignal?.aborted);
+
+    const arm = (ms) => {
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+            const seconds = Math.max(1, Math.round((Date.now() - phaseStartedAt) / 1000));
+            timeoutError = new Error(
+                phase === 'headers'
+                    ? `${label}: no response after ${seconds}s — the server never accepted the request (network blocked, DNS failure, or the provider is down).`
+                    : `${label}: the response ${phase === 'stream' ? 'stream stopped sending data' : 'stalled'} and was aborted after ${seconds}s of silence.`,
+            );
+            timeoutError.isTimeout = true;
+            controller.abort();
+        }, Math.max(1000, ms));
+    };
+
+    if (externalSignal) {
+        if (externalSignal.aborted) controller.abort();
+        else externalSignal.addEventListener('abort', () => controller.abort(), { once: true });
+    }
+
+    return {
+        controller,
+        /** Re-arm the guard for a new phase ('headers' | 'body' | 'stream'). */
+        phase(name, ms) {
+            phase = name;
+            phaseStartedAt = Date.now();
+            arm(ms);
+        },
+        cleanup: () => clearTimeout(timer),
+        externallyAborted,
+        timeoutError: () => timeoutError,
+    };
+}
+
+/** Own-guard abort → clear timeout error; external abort (race loser) → untouched AbortError. */
+function translateAbort(error, guard) {
+    if (guard.externallyAborted()) return error;
+    return guard.timeoutError() || (() => {
+        const aborted = new Error('The request was aborted.');
+        aborted.isTimeout = true;
+        return aborted;
+    })();
+}
 
 function buildBody(cfg, prompt) {
     const body = {
@@ -437,14 +511,17 @@ async function errorFromResponse(response, label) {
 
 /** Non-streaming OpenAI-compatible chat completion. Throws on failure. */
 async function requestChat(cfg, prompt, label, opts = {}) {
-    const { controller, cleanup } = linkedController(cfg.timeoutMs, opts.signal);
+    const guard = makeRequestGuard(opts.signal, label);
+    const total = Math.max(1000, Number(cfg.timeoutMs) || 60000);
     try {
+        guard.phase('headers', Math.min(total, FIRST_BYTE_CAP_MS));
         const response = await fetch(`${cfg.baseUrl}/chat/completions`, {
             method: 'POST',
-            signal: controller.signal,
+            signal: guard.controller.signal,
             headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.apiKey}` },
             body: JSON.stringify(buildBody(cfg, prompt)),
         });
+        guard.phase('body', total);
         if (!response.ok) throw await errorFromResponse(response, label);
         const data = await response.json();
         const { answer, finishReason } = extractMessageText(data);
@@ -456,8 +533,11 @@ async function requestChat(cfg, prompt, label, opts = {}) {
             throw new Error(`${label} returned an empty answer${hint}.`);
         }
         return answer;
+    } catch (error) {
+        if (error?.name === 'AbortError' || error?.code === 'ABORT_ERR') throw translateAbort(error, guard);
+        throw error;
     } finally {
-        cleanup();
+        guard.cleanup();
     }
 }
 
@@ -467,15 +547,19 @@ async function requestChat(cfg, prompt, label, opts = {}) {
  * throttles painting). Returns the final answer with thinking stripped.
  */
 async function requestChatStream(cfg, prompt, label, opts = {}) {
-    const { controller, cleanup } = linkedController(cfg.timeoutMs, opts.signal);
+    const guard = makeRequestGuard(opts.signal, label);
+    const total = Math.max(1000, Number(cfg.timeoutMs) || 60000);
+    const idleCap = Math.min(total, STREAM_IDLE_CAP_MS);
     try {
+        guard.phase('headers', Math.min(total, FIRST_BYTE_CAP_MS));
         const body = { ...buildBody(cfg, prompt), stream: true };
         const response = await fetch(`${cfg.baseUrl}/chat/completions`, {
             method: 'POST',
-            signal: controller.signal,
+            signal: guard.controller.signal,
             headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.apiKey}` },
             body: JSON.stringify(body),
         });
+        guard.phase('body', total);
         if (!response.ok) throw await errorFromResponse(response, label);
         if (!response.body?.getReader) {
             // Transport without a readable stream — degrade gracefully.
@@ -520,6 +604,9 @@ async function requestChatStream(cfg, prompt, label, opts = {}) {
         for (;;) {
             const { done, value } = await reader.read();
             if (done) break;
+            // The stream just proved it is alive — restart the idle window,
+            // so a long but healthy generation is never killed mid-answer.
+            guard.phase('stream', idleCap);
             sseBuffer += decoder.decode(value, { stream: true });
             let newline;
             while ((newline = sseBuffer.indexOf('\n')) !== -1) {
@@ -541,13 +628,19 @@ async function requestChatStream(cfg, prompt, label, opts = {}) {
             throw new Error(`${label} returned an empty answer${hint}.`);
         }
         return answer;
+    } catch (error) {
+        if (error?.name === 'AbortError' || error?.code === 'ABORT_ERR') throw translateAbort(error, guard);
+        throw error;
     } finally {
-        cleanup();
+        guard.cleanup();
     }
 }
 
 async function askWithMode(cfg, prompt, label, opts) {
-    const wantsStream = Boolean(opts?.onVisible);
+    // AI_STREAM=false disables provider streaming entirely (e.g. when a
+    // network stalls on SSE) — answers then arrive in one piece.
+    const wantsStream = Boolean(opts?.onVisible)
+        && String(process.env.AI_STREAM ?? 'true').trim().toLowerCase() !== 'false';
     if (wantsStream) {
         try {
             return await requestChatStream(cfg, prompt, label, opts);
@@ -993,23 +1086,23 @@ export async function askDeepSeek(question, opts = {}) {
 export async function askMuse(question, opts = {}) {
     let cfg = applyCallOptions(museConfig(), opts);
     if (!cfg.apiKey) {
-        throw new Error('Missing MUSE_API_KEY. Get a key at https://dev.meta.ai (Meta Model API), add it in Railway → Variables as MUSE_API_KEY (or MUSE_EMBER_API_KEY), then restart. Using OpenRouter instead? Also set MUSE_BASE_URL=https://openrouter.ai/api/v1 and MUSE_MODEL=meta/muse-ember.');
+        throw new Error('Missing MUSE_API_KEY. Get a Meta Model API key at https://dev.meta.ai, an OpenCode Console key at https://opencode.ai, or an OpenRouter key at https://openrouter.ai — add it in Railway → Variables as MUSE_API_KEY (or MUSE_EMBER_API_KEY), then restart. The key shape picks the host automatically.');
     }
     try {
         return await askWithMode(cfg, question, 'Muse Ember', opts);
     } catch (error) {
         if (error.statusCode === 401 || error.statusCode === 403) {
-            const friendly = new Error(`The Muse Ember API rejected the key (sent: ${maskKey(cfg.apiKey)}). Check MUSE_API_KEY in Railway → Variables — a Meta key (dev.meta.ai) goes to api.meta.ai, an OpenRouter key needs MUSE_BASE_URL=https://openrouter.ai/api/v1 plus MUSE_MODEL=meta/muse-ember — then restart.`);
+            const friendly = new Error(`The ${cfg.gateway || 'Muse Ember'} API rejected the key (sent: ${maskKey(cfg.apiKey)}). Keys are routed by shape: "oc_sk_…" → OpenCode Console, "sk-or-…" → OpenRouter, anything else → Meta's api.meta.ai. Check MUSE_API_KEY in Railway → Variables (or set MUSE_BASE_URL / MUSE_MODEL to force a host), then restart.`);
             friendly.statusCode = error.statusCode;
             throw friendly;
         }
         if (error.statusCode === 402) {
-            const friendly = new Error('The Muse Ember API says the account has no credit (402). Top up your Meta Model API / OpenRouter balance, or remove MUSE_API_KEY to skip this provider.');
+            const friendly = new Error(`The ${cfg.gateway || 'Muse Ember'} API says the account has no credit or subscription for this model (402). Top up at that gateway (OpenCode needs credits or Go for muse-ember-1.1), or remove MUSE_API_KEY to skip this provider.`);
             friendly.statusCode = 402;
             throw friendly;
         }
         if (error.statusCode === 404) {
-            const friendly = new Error(`The Muse Ember API refused model "${cfg.model}" (404). Set MUSE_MODEL in Railway → Variables (muse-ember-1.1 on Meta's API, meta/muse-ember on OpenRouter), then restart.`);
+            const friendly = new Error(`The ${cfg.gateway || 'Muse Ember'} API refused model "${cfg.model}" (404). Set MUSE_MODEL in Railway → Variables (muse-ember-1.1 on Meta's API and OpenCode, meta/muse-ember-1.1 on OpenRouter), then restart.`);
             friendly.statusCode = 404;
             throw friendly;
         }
